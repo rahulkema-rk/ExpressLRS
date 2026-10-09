@@ -805,7 +805,8 @@ static void CheckConfigChangePending()
     if (syncSpamCounter > 0)
       return;
 
-#if !defined(PLATFORM_STM32) || defined(TARGET_USE_EEPROM)
+#if !defined(PLATFORM_STM32) || defined(TARGET_USE_EEPROM) || defined(STM32F4xx)
+    // (STM32F4: a flash sector erase can take ~1 s, far beyond hwTimer::pause() max, so just wait for TX end)
     while (busyTransmitting); // wait until no longer transmitting
 #else
     // The code expects to enter here shortly after the tock ISR has started sending the last

@@ -7,6 +7,10 @@
 #include "POWERMGNT.h"
 #include "devHandset.h"
 
+#if defined(TARGET_ANALOG_HANDSET)
+#include "AnalogHandset.h"
+#endif
+
 #if defined(PLATFORM_ESP32)
 #include "AutoDetect.h"
 #endif
@@ -22,7 +26,11 @@ static void initialize()
         return;
     }
 #endif
+#if defined(TARGET_ANALOG_HANDSET)
+    handset = new AnalogHandset();   // KFT: local gimbals/switches instead of CRSF UART
+#else
     handset = new CRSFHandset();
+#endif
 }
 
 static int start()
