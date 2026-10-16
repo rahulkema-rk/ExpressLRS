@@ -1,3 +1,9 @@
+#if defined(TARGET_RX_KFT_F405)
+#include "KftConsole.h"
+#include "KftChat.h"
+#include "KftSbus.h"
+#include "KftRxCli.h"
+#endif
 #include "rxtx_common.h"
 #include "LowPassFilter.h"
 
@@ -1109,8 +1115,10 @@ static bool ICACHE_RAM_ATTR ProcessRfPacket_SYNC(uint32_t const now, OTA_Sync_s 
 
 bool ICACHE_RAM_ATTR ProcessRFPacket(SX12xxDriverCommon::rx_status const status)
 {
+    kftCnt[KFT_C_IRQ_RX]++;
     if (status != SX12xxDriverCommon::SX12XX_RX_OK)
     {
+        kftCnt[KFT_C_BADCRC]++;
         DBGVLN("HW CRC error");
         #if defined(DEBUG_RX_SCOREBOARD)
             lastPacketCrcError = true;
@@ -1194,6 +1202,7 @@ bool ICACHE_RAM_ATTR RXdoneISR(SX12xxDriverCommon::rx_status const status)
 
     if (ProcessRFPacket(status))
     {
+        kftCnt[KFT_C_PKT_OK]++;
         didFHSS = HandleFHSS();
 
         if (doStartTimer)
@@ -1209,6 +1218,7 @@ bool ICACHE_RAM_ATTR RXdoneISR(SX12xxDriverCommon::rx_status const status)
 
 void ICACHE_RAM_ATTR TXdoneISR()
 {
+    kftCnt[KFT_C_TXDONE]++;
     Radio.RXnb();
 #if defined(Regulatory_Domain_EU_CE_2400)
     SetClearChannelAssessmentTime();
@@ -1245,6 +1255,11 @@ void MspReceiveComplete()
         });
 #endif
         break;
+#if defined(TARGET_RX_KFT_F405)
+    case KFT_CHAT_MARK: // KFT chat message from the transmitter console
+        kftChatIn(&MspData[2], MspData[1]);
+        break;
+#endif
     case MSP_ELRS_MAVLINK_TLM: // 0xFD
         // raw mavlink data
         mavlinkOutputBuffer.atomicPushBytes(&MspData[2], MspData[1]);
@@ -1356,6 +1371,18 @@ static void setupSerial()
     }
 #endif
     bool invert = config.GetSerialProtocol() == PROTOCOL_SBUS || config.GetSerialProtocol() == PROTOCOL_INVERTED_CRSF || config.GetSerialProtocol() == PROTOCOL_DJI_RS_PRO;
+
+#if defined(TARGET_RX_KFT_F405)
+    if (config.GetSerialProtocol() == PROTOCOL_SBUS && !firmwareOptions.is_airport)
+    {
+        // Standard (inverted) SBUS without an external inverter: the F405 UART cannot invert, so the frame is
+        // played out on PA2 by TIM2 + DMA (see KftSbus.h).  The UART is not started in this mode.
+        kftSbusBegin();
+        static NullStream kftSbusNullIn;
+        serialIO = new SerialSBUS(kftSbusPort(), kftSbusNullIn);
+        return;
+    }
+#endif
 
 #ifdef PLATFORM_STM32
 #if defined(TARGET_R9SLIMPLUS_RX)
@@ -1666,6 +1693,9 @@ static void setupRadio()
     //Radio.currSyncWord = UID[3];
 #endif
     bool init_success = Radio.Begin(FHSSgetMinimumFreq(), FHSSgetMaximumFreq());
+#if defined(TARGET_RX_KFT_F405)
+    kftRadioBootCheck(init_success);   // KFT: print E28 SPI / init result on the UART console
+#endif
     POWERMGNT::init();
     if (!init_success)
     {
@@ -2138,6 +2168,9 @@ void setup()
 #endif
 
     devicesStart();
+#if defined(TARGET_RX_KFT_F405)
+    kftRxCliReady();
+#endif
 
     // setup() eats up some of this time, which can cause the first mode connection to fail.
     // Resetting the time here give the first mode a better chance of connection.
@@ -2151,6 +2184,9 @@ void loop()
 #endif
 {
     unsigned long now = millis();
+#if defined(TARGET_RX_KFT_F405)
+    kftRxCliPoll();
+#endif
 
     if (MspReceiver.HasFinishedData())
     {
@@ -2218,6 +2254,23 @@ void loop()
         DBGLN("Timer locked");
     }
 
+#if defined(TARGET_RX_KFT_F405)
+    if (kftChatOutInFlight())
+    {
+        if (!TelemetrySender.IsActive()) kftChatOutDone(true);                       // transmitter confirmed the last piece
+        else if (kftChatOutTimedOut()) { TelemetrySender.ResetState(); kftChatOutDone(false); }
+    }
+    if (!TelemetrySender.IsActive() && connectionState == connected)
+    {
+        uint8_t chatLen = 0;
+        uint8_t *chatFrame = kftChatOutPending(&chatLen);
+        if (chatFrame != nullptr)
+        {
+            TelemetrySender.SetDataToTransmit(chatFrame, chatLen);
+            kftChatOutStarted();
+        }
+    }
+#endif
     uint8_t *nextPayload = 0;
     uint8_t nextPlayloadSize = 0;
     if (!TelemetrySender.IsActive() && telemetry.GetNextPayload(&nextPlayloadSize, &nextPayload))

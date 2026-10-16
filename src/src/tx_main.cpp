@@ -1,4 +1,8 @@
+#if defined(TARGET_ANALOG_HANDSET)
+#include "KftConsole.h"
+#endif
 #include "rxtx_common.h"
+#include "KftChat.h"
 
 #include "CRSFHandset.h"
 #include "dynpower.h"
@@ -24,6 +28,9 @@
 #include "devBackpack.h"
 
 #include "MAVLink.h"
+#if defined(TARGET_TX_KFT_T12)
+#include "KftCli.h"
+#endif
 
 #if defined(PLATFORM_ESP32_S3)
 #include "USB.h"
@@ -848,7 +855,9 @@ bool ICACHE_RAM_ATTR RXdoneISR(SX12xxDriverCommon::rx_status const status)
     return false; // Already received tlm, do not run ProcessTLMpacket() again.
   }
 
+  kftCnt[KFT_C_IRQ_RX]++;
   bool packetSuccessful = ProcessTLMpacket(status);
+  if (packetSuccessful) kftCnt[KFT_C_PKT_OK]++; else kftCnt[KFT_C_BADCRC]++;
 #if defined(Regulatory_Domain_EU_CE_2400)
   if (packetSuccessful)
   {
@@ -861,6 +870,7 @@ bool ICACHE_RAM_ATTR RXdoneISR(SX12xxDriverCommon::rx_status const status)
 
 void ICACHE_RAM_ATTR TXdoneISR()
 {
+  kftCnt[KFT_C_TXDONE]++;
   if (!busyTransmitting)
   {
     return; // Already finished transmission and do not call HandleFHSS() a second time, which may hop the frequency!
@@ -1414,6 +1424,9 @@ void setup()
     if (GPIO_PIN_SCK != UNDEF_PIN)
     {
       init_success = Radio.Begin(FHSSgetMinimumFreq(), FHSSgetMaximumFreq());
+#if defined(TARGET_ANALOG_HANDSET)
+      kftRadioBootCheck(init_success);   // KFT: print E28 SPI / init result on the console
+#endif
     }
     else
     {
@@ -1540,7 +1553,21 @@ void loop()
             sendMAVLinkTelemetryToBackpack(CRSFinBuffer);
           }
         }
+#if defined(TARGET_TX_KFT_T12)
+        else
+        {
+          // KFT: MAVLink from the receiver's flight controller port -> USB-C COM port (Mission Planner)
+          kftMavDownlink(CRSFinBuffer + CRSF_FRAME_NOT_COUNTED_BYTES, CRSFinBuffer[1]);
+        }
+#endif
       }
+#if defined(TARGET_TX_KFT_T12)
+      else if (CRSFinBuffer[0] == KFT_CHAT_MARK)
+      {
+        // KFT chat message from the receiver: show it on the console, do not pass it to the handset
+        kftChatIn(&CRSFinBuffer[2], CRSFinBuffer[1]);
+      }
+#endif
       else
       {
         // Send all other tlm to handset
@@ -1550,6 +1577,13 @@ void loop()
       TelemetryReceiver.Unlock();
   }
 
+#if defined(TARGET_TX_KFT_T12)
+  if (kftChatOutInFlight())
+  {
+    if (!MspSender.IsActive()) kftChatOutDone(true);                                  // receiver confirmed the last piece
+    else if (kftChatOutTimedOut()) { MspSender.ResetState(); kftChatOutDone(false); }
+  }
+#endif
   // only send msp data when binding is not active
   static bool mspTransferActive = false;
   if (InBindingMode)
@@ -1588,6 +1622,18 @@ void loop()
         MspSender.SetDataToTransmit(mspData, mspLen);
         mspTransferActive = true;
       }
+#if defined(TARGET_TX_KFT_T12)
+      else if (connectionState == connected)
+      {
+        uint8_t chatLen = 0;
+        uint8_t *chatFrame = kftChatOutPending(&chatLen);
+        if (chatFrame != nullptr)
+        {
+          MspSender.SetDataToTransmit(chatFrame, chatLen);
+          kftChatOutStarted();
+        }
+      }
+#endif
     }
   }
 
@@ -1611,4 +1657,25 @@ void loop()
         MspSender.SetDataToTransmit(nextPayload, nextPlayloadSize);
     }
   }
+#if defined(TARGET_TX_KFT_T12)
+  else
+  {
+    // KFT: MAVLink from the USB-C COM port (Mission Planner) -> radio -> receiver -> flight controller.
+    // Same stubborn MSP sender the chat uses, up to 60 bytes per message.
+    if (connectionState != connected)
+    {
+      kftMavUplinkClear();                 // no link: never let old MAVLink pile up
+    }
+    else if (!MspSender.IsActive() && kftMavUplinkPending() > 0)
+    {
+      uint8_t n = (uint8_t)kftMavUplinkTake(mavlinkSSBuffer + CRSF_FRAME_NOT_COUNTED_BYTES, 60);
+      if (n > 0)
+      {
+        mavlinkSSBuffer[0] = MSP_ELRS_MAVLINK_TLM;     // receiver tells MAVLink from normal MSP by this first byte
+        mavlinkSSBuffer[1] = n;
+        MspSender.SetDataToTransmit(mavlinkSSBuffer, n + CRSF_FRAME_NOT_COUNTED_BYTES);
+      }
+    }
+  }
+#endif
 }

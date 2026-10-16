@@ -294,6 +294,13 @@ public:
 #if defined(PLATFORM_ESP32)
     void SetSerial1Protocol(eSerial1Protocol serial1Protocol);
 #endif
+#if defined(TARGET_RX_KFT_F405)
+    // KFT: MAVLink bridge settings kept in the (otherwise unused on STM32) secondary-serial nibble:
+    // bit0 = bridge on, bits1-2 = baud index (0 57600, 1 115200, 2 230400, 3 460800)
+    uint8_t GetKftMav() const { return m_config.serial1Protocol; }
+    void SetKftMav(uint8_t v);
+    void KftFirstBoot();                  // one-time KFT default: SBUS
+#endif
     void SetTeamraceChannel(uint8_t teamraceChannel);
     void SetTeamracePosition(uint8_t teamracePosition);
     void SetFailsafeMode(eFailsafeMode failsafeMode);

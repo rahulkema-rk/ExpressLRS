@@ -12,7 +12,7 @@
 //  it matches HSE_VALUE (+-3 %).  Otherwise it falls back to HSI/168 MHz and records
 //  that in kft_clock_status so the _DEBUG build can print it.  Never overclocks.
 // =============================================================================
-#if defined(TARGET_TX_KFT_T12)
+#if defined(TARGET_TX_KFT_T12) || defined(TARGET_RX_KFT_F405)
 
 #include <Arduino.h>
 #include "stm32f4xx_hal.h"
@@ -155,9 +155,19 @@ extern "C" void SystemClock_Config(void)
     kft_clock_tail();
 }
 
-// Called by the Arduino STM32 core before setup(): LEDs and buzzer off.
+#if defined(TARGET_RX_KFT_F405)
+// rx_main.cpp (reset_into_bootloader) writes an "ELRS bootloader" request into a RAM block named
+// _bootloader_data.  Stock STM32 RX targets get it from a custom linker script at the top of RAM.
+// This board uses the ST ROM bootloader (no ELRS bootloader), so the block is just a spare 128 bytes
+// of RAM: the request is written, nothing reads it, and the MCU simply restarts.
+volatile uint32_t _bootloader_data[32] __attribute__((used));
+#endif
+
+// Called by the Arduino STM32 core before setup().
+//  TX board: LEDs and buzzer off.   RX board: nothing to do (no MCU-driven LEDs).
 extern "C" void __attribute__((used)) initVariant(void)
 {
+#if defined(TARGET_TX_KFT_T12)
     pinMode(GPIO_PIN_LED, OUTPUT);
     digitalWrite(GPIO_PIN_LED, LOW);
     pinMode(KFT_PIN_LED_A, OUTPUT); digitalWrite(KFT_PIN_LED_A, LOW);
@@ -167,6 +177,13 @@ extern "C" void __attribute__((used)) initVariant(void)
     pinMode(KFT_PIN_LED_WIFI, OUTPUT); digitalWrite(KFT_PIN_LED_WIFI, LOW);
     pinMode(GPIO_PIN_BUZZER, OUTPUT);
     digitalWrite(GPIO_PIN_BUZZER, LOW);
+#endif
+#if defined(TARGET_RX_KFT_F405) && defined(KFT_RX_BIND_GND_PIN)
+    // Bind pad: the receiver itself provides the "ground" half, so a plain jumper between
+    // PC6 and PC7 on header H1 is enough.  PC7 is an output held LOW (a jumper to PC6 pulls PC6 low).
+    pinMode(KFT_RX_BIND_GND_PIN, OUTPUT);
+    digitalWrite(KFT_RX_BIND_GND_PIN, LOW);
+#endif
 }
 
 #endif

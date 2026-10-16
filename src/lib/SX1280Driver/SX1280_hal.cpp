@@ -21,6 +21,9 @@ Modified and adapted by Alessandro Carcione for ELRS project
 #include "SX1280_hal.h"
 #include <SPIEx.h>
 #include "logging.h"
+#if defined(TARGET_TX_KFT_T12) || defined(TARGET_RX_KFT_F405)
+#include "KftConsole.h"
+#endif
 
 SX1280Hal *SX1280Hal::instance = NULL;
 
@@ -90,7 +93,13 @@ void SX1280Hal::init()
     SPIEx.setMISO(GPIO_PIN_MISO);
     SPIEx.setSCLK(GPIO_PIN_SCK);
     SPIEx.begin();
+#if defined(TARGET_TX_KFT_T12) || defined(TARGET_RX_KFT_F405)
+    // KFT: SPI1 sits on APB2 = 84 MHz, so DIV4 would be 21 MHz - above the SX1280/81 limit of 18 MHz and
+    // far too fast for jumper wires (unstable chip-revision reads, no link).  DIV16 = 5.25 MHz.
+    SPIEx.setClockDivider(SPI_CLOCK_DIV16);
+#else
     SPIEx.setClockDivider(SPI_CLOCK_DIV4); // 72 / 8 = 9 MHz
+#endif
 #endif
 
     //attachInterrupt(digitalPinToInterrupt(GPIO_PIN_BUSY), this->busyISR, CHANGE); //not used atm
@@ -277,7 +286,13 @@ bool ICACHE_RAM_ATTR SX1280Hal::WaitOnBusy(SX12XX_Radio_Number_t radioNumber)
             // Use this time to call micros().
             uint32_t now = micros();
             if (startTime == 0) startTime = now;
-            if ((now - startTime) > wtimeoutUS) return false;
+            if ((now - startTime) > wtimeoutUS)
+            {
+#if defined(TARGET_TX_KFT_T12) || defined(TARGET_RX_KFT_F405)
+                kftCnt[KFT_C_BUSYTO]++;
+#endif
+                return false;
+            }
         }
     }
     else

@@ -1,5 +1,5 @@
 // =============================================================================
-//  KFT T12 - STM32F405RGT7 + SX1281 + RFX2401C  - ExpressLRS 3.5.0 TX target
+//  KFT T12 - STM32F405RGT7 + E28-2G4M27SX (SX1281 + 27 dBm PA) - ExpressLRS 3.5.0 TX target
 //  Pin map taken from the FINAL schematic "SCH_Schematic2_2026-10-08"
 //  (STM32F405RGT7 block, U9 / RF module U2).
 // =============================================================================
@@ -21,8 +21,22 @@
 #define GPIO_PIN_MISO           PA6     // MISO_RF     (U2 pin 3  MISO)
 #define GPIO_PIN_SCK            PA5     // SCK_RF      (U2 pin 5  SCK)
 #define GPIO_PIN_RST            PC13    // NRESET_RF1  (U2 pin 11)  (PC13/14/15: low-drive RTC-domain pins, fine for static/slow signals)
-#define GPIO_PIN_BUSY           PC14    // BUSY_RF1    (U2 pin 12)
-#define GPIO_PIN_DIO1           PC15    // DIO1_RF1    (U2 pin 13)  -> EXTI15
+// BUSY / DIO1 wiring options (default = the PC14/PC15 pins of the carrier PCB, which are NOT usable on the KFT STM32 core
+// module because a 32.768 kHz crystal sits on them: BUSY and DIO1 then read the same stuck level).
+//   default                      : BUSY not used (ELRS timed delays) + radio flags polled over SPI every 100 us   -> works as-is
+//   -D KFT_PC14_PC15_FREE        : use real BUSY=PC14 and DIO1=PC15 (after the 32.768 kHz crystal is removed)
+//   -D KFT_BUSY_DIO1_ON_PB6_PB5  : flying wires E28 BUSY -> PB6 and E28 DIO1 -> PB5 (the pins your TX_DONE / RX_DONE test used
+//                                  were BUSY=PB8, DIO1=PB5; PB8 is RX_EN here, so BUSY goes to PB6)
+#if defined(KFT_BUSY_DIO1_ON_PB6_PB5)
+#define GPIO_PIN_BUSY           PB6
+#define GPIO_PIN_DIO1           PB5
+#elif defined(KFT_PC14_PC15_FREE)
+#define GPIO_PIN_BUSY           PC14
+#define GPIO_PIN_DIO1           PC15
+#else
+#define GPIO_PIN_BUSY           UNDEF_PIN
+#define GPIO_PIN_DIO1           PC15
+#endif
 #define GPIO_PIN_TX_ENABLE      PB9     // TXEN_RF1    (U2 pin 9)
 #define GPIO_PIN_RX_ENABLE      PB8     // RXEN_RF1    (U2 pin 8)
 // U2 DIO2 / DIO3 are not connected.
@@ -95,14 +109,15 @@
 // !! two SWD signals are SWAPPED relative to the chip.  See docs: cross the two ST-Link leads or use DFU.
 
 // ---------------------------------------------------------------------------
-//  Output power  --  *** UNCALIBRATED, MEASURE BEFORE FLYING ***
-//  SX1281 register dBm values driving an RFX2401C.  Levels map to
-//  MinPower..MaxPower in order.  Keep within your local regulatory limit.
+//  Output power  --  *** ESTIMATE, MEASURE BEFORE FLYING ***
+//  E28-2G4M27SX datasheet: SX1281 set to 0 dBm gives about 27 dBm out of the module (about 27 dB gain,
+//  saturating).  The values below assume that gain: nominal 10 / 25 / 50 / 100 mW.  Default = lowest.
+//  Measure the real output with a power meter + attenuator and adjust.  Keep within local regulation.
 // ---------------------------------------------------------------------------
 #define MinPower                PWR_10mW
 #define HighPower               PWR_50mW
 #define MaxPower                PWR_100mW
 #define DefaultPower            PWR_10mW
-#define POWER_OUTPUT_VALUES     {-12, -9, -6, -3}      // 10 / 25 / 50 / 100 mW (nominal)
+#define POWER_OUTPUT_VALUES     {-17, -14, -11, -8}    // 10 / 25 / 50 / 100 mW (nominal, unmeasured)
 
 // No fan, no display, no gyro, no VTX on this board

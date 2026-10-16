@@ -621,6 +621,11 @@ TxConfig::SetDefaults(bool commit)
     m_config.version = TX_CONFIG_VERSION | TX_CONFIG_MAGIC;
     m_config.powerFanThreshold = PWR_250mW;
     m_modified = ALL_CHANGED;
+#if defined(TARGET_TX_KFT_T12)
+    // KFT: telemetry ratio 1:2 on fresh settings (after a flash), so the MAVLink bridge works without typing  tlm 8
+    for (unsigned i = 0; i < CONFIG_TX_MODEL_CNT; i++)
+        m_config.model_config[i].tlm = TLM_RATIO_1_2;
+#endif
 
     if (commit)
     {
@@ -727,6 +732,9 @@ void RxConfig::Load()
     if (version == RX_CONFIG_VERSION)
     {
         CheckUpdateFlashedUid(false);
+#if defined(TARGET_RX_KFT_F405)
+        KftFirstBoot();
+#endif
         return;
     }
 
@@ -735,6 +743,9 @@ void RxConfig::Load()
     {
         SetDefaults(true);
         CheckUpdateFlashedUid(true);
+#if defined(TARGET_RX_KFT_F405)
+        KftFirstBoot();
+#endif
         return;
     }
 
@@ -748,6 +759,21 @@ void RxConfig::Load()
     m_modified = true;
     Commit();
 }
+
+#if defined(TARGET_RX_KFT_F405)
+// KFT receiver default, applied ONCE per receiver (marker value 5 in the otherwise unused nibble):
+// standard inverted SBUS to the flight controller RC IN pad (the same setting 'proto sbus' writes).
+// The MAVLink bridge and the transmitter telemetry ratio are NOT touched (Update 28 behaviour).
+void RxConfig::KftFirstBoot()
+{
+    if (m_config.serial1Protocol_unused == 5)
+        return;
+    m_config.serialProtocol = PROTOCOL_SBUS;
+    m_config.serial1Protocol_unused = 5;
+    m_modified = true;
+    Commit();
+}
+#endif
 
 void RxConfig::CheckUpdateFlashedUid(bool skipDescrimCheck)
 {
@@ -1192,6 +1218,18 @@ void RxConfig::SetSerial1Protocol(eSerial1Protocol serialProtocol)
     if (m_config.serial1Protocol != serialProtocol)
     {
         m_config.serial1Protocol = serialProtocol;
+        m_modified = true;
+    }
+}
+#endif
+
+#if defined(TARGET_RX_KFT_F405)
+void RxConfig::SetKftMav(uint8_t v)
+{
+    v &= 0x0F;
+    if (m_config.serial1Protocol != v)
+    {
+        m_config.serial1Protocol = v;
         m_modified = true;
     }
 }

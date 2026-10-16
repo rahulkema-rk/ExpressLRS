@@ -6,6 +6,7 @@
 #include "crsf_protocol.h"
 #include "logging.h"
 #include "KftCli.h"
+#include "OTA.h"
 #include "stm32f4xx_hal.h"
 
 extern "C" volatile uint8_t kft_clock_status;
@@ -35,7 +36,7 @@ extern "C" volatile uint32_t kft_hse_measured_hz;
 #define KFT_ADC_CENTER_DEFAULT 2048
 #endif
 #ifndef KFT_DEADBAND
-#define KFT_DEADBAND 25                  // raw counts around centre treated as centre
+#define KFT_DEADBAND 60                  // raw counts around centre treated as centre
 #endif
 // Set to 1 to reverse an axis (check direction with the _DEBUG build first)
 #ifndef KFT_INV_RIGHT_X
@@ -84,10 +85,12 @@ static Stick sticks[ST_COUNT] = {
 
 static int32_t readRaw(const Stick &s)
 {
-    // 2x oversample, cheap noise reduction
-    int32_t a = analogRead(s.pin);
-    int32_t b = analogRead(s.pin);
-    return (a + b) >> 1;
+    // the first conversion after switching ADC channel still carries charge of the previous channel
+    // ("ghosting" between neighbouring sticks) - throw it away, then average 4 conversions
+    (void)analogRead(s.pin);
+    int32_t acc = 0;
+    for (int i = 0; i < 4; i++) acc += analogRead(s.pin);
+    return acc >> 2;
 }
 
 static uint16_t scaleStick(const Stick &s)
@@ -186,7 +189,7 @@ static bool cfgValid(const KftCfg &c)
 {
     for (int i = 0; i < IN_COUNT; i++) if (c.chan[i] < 1 || c.chan[i] > CRSF_NUM_CHANNELS) return false;
     for (int i = 0; i < 4; i++) if (c.toggle[i] > 1) return false;
-    return c.invMask < (1u << IN_COUNT);
+    return c.invMask < 0x10000u;        // bits 0-11 invert, bits 12-15 = stick 0-3 disabled ("use <in> off")
 }
 
 // ---------------------------------------------------------------------------
@@ -403,6 +406,36 @@ int kftCfgSetInvert(const char *name, bool on)
     return 0;
 }
 
+static uint8_t autoOffMask = 0;       // sticks found unstable at boot (bit = input index AIL..RUD)
+// switch a STICK input off (output stays at neutral) - for a stick that is not connected / floating. 0 ok, 1 unknown, 2 not a stick
+int kftCfgSetUse(const char *name, bool on)
+{
+    int i = findInput(name);
+    if (i < 0) return 1;
+    if (i > IN_RUD) return 2;
+    if (on) { cfg.invMask &= ~(1u << (12 + i)); autoOffMask &= ~(1u << i); } else cfg.invMask |= (1u << (12 + i));
+    return 0;
+}
+
+static int32_t rawLo[ST_COUNT] = { 4095, 4095, 4095, 4095 }, rawHi[ST_COUNT] = { 0, 0, 0, 0 };
+// prints the spread of the raw ADC readings since the previous call, then starts a new measurement
+void kftStickTest()
+{
+    static const char *const nm[ST_COUNT] = { "right X (ail, PA1)", "right Y (ele, PA2)", "left X  (rud, PA3)", "left Y  (thr, PC4)" };
+    kftCliPrint("raw ADC spread since the last  sticktest  (hands OFF the sticks; 0..4095):\r\n");
+    for (int i = 0; i < ST_COUNT; i++)
+    {
+        int32_t lo = rawLo[i], hi = rawHi[i];
+        if (hi < lo) { kftCliPrint("  %s : no data yet - wait a few seconds and type sticktest again\r\n", nm[i]); continue; }
+        int d = (int)(hi - lo);
+        const char *v = d <= 12 ? "steady - OK" : d <= 40 ? "small noise" : "WANDERING - floating pin / no pot / bad ground";
+        kftCliPrint("  %s : min %4ld max %4ld spread %3d  %s%s\r\n", nm[i], (long)lo, (long)hi, d, v,
+                    (((cfg.invMask >> (12 + stickInput[i])) & 1u) || ((autoOffMask >> stickInput[i]) & 1u)) ? "   [OUTPUT OFF]" : "");
+        rawLo[i] = 4095; rawHi[i] = 0;
+    }
+    kftCliPrint("spread 40 or more with hands off = that input is not a clean joystick signal (see: use <in> off)\r\n");
+}
+
 // returns the name of another input that uses the same channel, or nullptr
 const char *kftCfgChannelClash(const char *name)
 {
@@ -484,6 +517,83 @@ void kftCfgShow()
     kftCliPrint("CH5 is ELRS's arm channel (telemetry ratio / safety). Unused channels: CH3 and CH9-12 rest low, the rest centre.\r\n");
 }
 
+// ---------------------------------------------------------------------------
+//  Bench-test helpers (console):  pins | pins watch on|off | led <name> on|off|auto | beep
+//  These work on the RAW pin level, independent of the channel mapping, so every wire of the
+//  board can be proven on its own.
+// ---------------------------------------------------------------------------
+struct TestPin { uint8_t pin; const char *name; const char *label; };
+static const TestPin testPins[] = {
+    { (uint8_t)KFT_PIN_SW_E_P1, "PB0",  "SW E pos 1" }, { (uint8_t)KFT_PIN_SW_E_P2, "PB1",  "SW E pos 2" },
+    { (uint8_t)KFT_PIN_SW_F_P1, "PD2",  "SW F pos 1" }, { (uint8_t)KFT_PIN_SW_F_P2, "PC12", "SW F pos 2" },
+    { (uint8_t)KFT_PIN_SW_G_P1, "PB12", "SW G pos 1" }, { (uint8_t)KFT_PIN_SW_G_P2, "PB13", "SW G pos 2" },
+    { (uint8_t)KFT_PIN_SW_H_P1, "PB14", "SW H pos 1" }, { (uint8_t)KFT_PIN_SW_H_P2, "PB15", "SW H pos 2" },
+    { (uint8_t)KFT_PIN_BTN_A,   "PC6",  "button A" },   { (uint8_t)KFT_PIN_BTN_B,   "PC7",  "button B" },
+    { (uint8_t)KFT_PIN_BTN_C,   "PC8",  "button C" },   { (uint8_t)KFT_PIN_BTN_D,   "PC9",  "button D" },
+    { (uint8_t)GPIO_PIN_BUTTON, "PC10", "Button_WIFI (bind button)" },
+};
+static constexpr int TEST_PINS = sizeof(testPins) / sizeof(testPins[0]);
+static bool pinWatch = false;
+static uint8_t ptLevel[TEST_PINS];
+static uint8_t ptCount[TEST_PINS];
+
+void kftPinWatch(bool on)
+{
+    pinWatch = on;
+    for (int i = 0; i < TEST_PINS; i++) { ptLevel[i] = digitalRead(testPins[i].pin); ptCount[i] = 0; }
+}
+
+static void pinWatchPoll()                  // called every 1 ms; 10 ms debounce
+{
+    if (!pinWatch) return;
+    for (int i = 0; i < TEST_PINS; i++)
+    {
+        uint8_t v = digitalRead(testPins[i].pin);
+        if (v == ptLevel[i]) { ptCount[i] = 0; continue; }
+        if (++ptCount[i] >= 10)
+        {
+            ptLevel[i] = v; ptCount[i] = 0;
+            kftCliPrint("PIN %-4s (%s) -> %s\r\n", testPins[i].name, testPins[i].label, v ? "HIGH (open)" : "LOW (closed to GND)");
+        }
+    }
+}
+
+void kftPinsShow()
+{
+    kftCliPrint("digital inputs (1 = HIGH/open, 0 = LOW/closed to GND):\r\n");
+    for (int i = 0; i < TEST_PINS; i++)
+        kftCliPrint("  %-4s %-26s = %d\r\n", testPins[i].name, testPins[i].label, digitalRead(testPins[i].pin));
+    kftCliPrint("analog (0..4095): PA1 right X = %ld   PA2 right Y = %ld   PA3 left X = %ld   PC4 left Y = %ld\r\n",
+                (long)stickNow(ST_RX), (long)stickNow(ST_RY), (long)stickNow(ST_LX), (long)stickNow(ST_LY));
+}
+
+static int8_t outOverride[6] = { -1, -1, -1, -1, -1, -1 };    // led A,B,C,D,wifi,power : -1 auto, 0 off, 1 on
+static const char *const outName[6] = { "a", "b", "c", "d", "wifi", "power" };
+
+// 0 ok, 1 unknown LED, 2 bad state
+int kftLedTest(const char *name, const char *state)
+{
+    int k = -1;
+    for (int i = 0; i < 6; i++) if (!strcasecmp(name, outName[i])) k = i;
+    if (k < 0) return 1;
+    int8_t v;
+    if (!strcasecmp(state, "on")) v = 1;
+    else if (!strcasecmp(state, "off")) v = 0;
+    else if (!strcasecmp(state, "auto")) v = -1;
+    else return 2;
+    outOverride[k] = v;
+    return 0;
+}
+
+void kftBeep(int ms)
+{
+#if defined(GPIO_PIN_BUZZER)
+    if (ms < 20) ms = 20;
+    if (ms > 2000) ms = 2000;
+    tone(GPIO_PIN_BUZZER, 2700, ms);
+#endif
+}
+
 static uint8_t lastLQ = 0, lastRssi = 0;
 
 void AnalogHandset::sendTelemetryToTX(uint8_t *data)
@@ -542,6 +652,25 @@ void AnalogHandset::Begin()
     for (uint8_t i = 8; i < 12; i++) ChannelData[i] = CH_LOW;
 
     kftCliBegin();
+    // stability check: a stick whose ADC wanders at power-on (not connected / floating) is switched off, so it can
+    // never send random values. "use <stick> on" re-enables it.
+    {
+        int32_t lo[ST_COUNT], hi[ST_COUNT];
+        for (int i = 0; i < ST_COUNT; i++) { lo[i] = 4095; hi[i] = 0; }
+        for (int n = 0; n < 40; n++)
+        {
+            for (int i = 0; i < ST_COUNT; i++) { int32_t r = readRaw(sticks[i]); if (r < lo[i]) lo[i] = r; if (r > hi[i]) hi[i] = r; }
+            delay(5);
+        }
+        static const char *const nm[ST_COUNT] = { "ail (right X, PA1)", "ele (right Y, PA2)", "rud (left X, PA3)", "thr (left Y, PC4)" };
+        for (int i = 0; i < ST_COUNT; i++)
+            if (hi[i] - lo[i] > 80)
+            {
+                autoOffMask |= 1u << stickInput[i];
+                kftCliPrint("STICK %s UNSTABLE at power-on (spread %d): output kept neutral. Check wiring, then type  use %s on\r\n",
+                            nm[i], (int)(hi[i] - lo[i]), inName[stickInput[i]]);
+            }
+    }
     beginMs = millis();
     lastSampleUs = micros();
     started = true;
@@ -555,12 +684,84 @@ void AnalogHandset::End()
     started = false;
 }
 
+// What the RECEIVER will output for a transmitter value: the radio packet quantises the channels (CH1-4 10 bit,
+// CH5 ONE bit, CH6-12 7 bit, CH13-16 not sent in the 8 byte packet). `stream on` prints this value, so the transmitter and
+// receiver consoles show the same numbers.
+static uint16_t otaView(int idx, uint16_t v)
+{
+    if (v < CRSF_CHANNEL_VALUE_MIN) v = CRSF_CHANNEL_VALUE_MIN;
+    if (v > CRSF_CHANNEL_VALUE_MAX) v = CRSF_CHANNEL_VALUE_MAX;
+    if (OtaIsFullRes)
+    {
+        if (idx == 4 && OtaSwitchModeCurrent != smHybridOr16ch) return BIT_to_CRSF(CRSF_to_BIT(v));
+        return (uint16_t)((v >> 1) << 1);
+    }
+    if (idx < 4) return UINT10_to_CRSF(CRSF_to_UINT10(v));
+    if (idx == 4) return BIT_to_CRSF(CRSF_to_BIT(v));
+    if (OtaSwitchModeCurrent == smWideOr8ch)
+    {
+        if (idx > 11) return CRSF_CHANNEL_VALUE_MID;
+        bool every = (ExpressLRS_currTlmDenom > 1) && (ExpressLRS_currTlmDenom < 8);
+        return N_to_CRSF(CRSF_to_N(v, every ? 64 : 128), every ? 63 : 127);
+    }
+    if (idx == 11) return N_to_CRSF(CRSF_to_N(v, 16), 15);
+    if (idx <= 10) return SWITCH3b_to_CRSF(CRSF_to_SWITCH3b(v));
+    return CRSF_CHANNEL_VALUE_MID;
+}
+
+// `stream on`: print ONLY when a channel really changes (>= 20 us), at most one line per channel every 150 ms.
+// A channel that reverses direction 4 times within 2 s is reported once as unstable and then muted until it is quiet for 3 s.
+static void quietStream(uint32_t now)
+{
+    static uint16_t lastP[16];
+    static uint32_t lastT[16], quietT[16], winT[16];
+    static int8_t lastDir[16];
+    static uint8_t rev[16];
+    static bool mute[16], init = false, lastConn = false;
+    if (!init)
+    {
+        init = true;
+        for (int i = 0; i < 16; i++) { lastP[i] = CRSF_to_US(otaView(i, ChannelData[i])); lastDir[i] = 0; }
+    }
+    bool conn = (connectionState == connected);
+    if (conn != lastConn) { lastConn = conn; kftCliPrint("LINK %s\r\n", conn ? "CONNECTED" : "LOST (no link)"); }
+    for (int ch = 0; ch < 16; ch++)
+    {
+        const char *who = nullptr;
+        for (int in = 0; in < IN_COUNT; in++) if (cfg.chan[in] == ch + 1) who = inName[in];
+        if (!who) continue;
+        uint16_t u = CRSF_to_US(otaView(ch, ChannelData[ch]));
+        int d = (int)u - (int)lastP[ch];
+        bool big = (d >= 20 || d <= -20);
+        if (mute[ch])
+        {
+            if (big) { lastP[ch] = u; quietT[ch] = now; }
+            else if (now - quietT[ch] > 3000) { mute[ch] = false; rev[ch] = 0; }
+            continue;
+        }
+        if (!big || (now - lastT[ch]) < 150) continue;
+        int8_t dir = d > 0 ? 1 : -1;
+        if (now - winT[ch] > 2000) { winT[ch] = now; rev[ch] = 0; }
+        if (lastDir[ch] != 0 && dir != lastDir[ch]) rev[ch]++;
+        lastDir[ch] = dir;
+        if (rev[ch] >= 4 && ch < 4)
+        {
+            kftCliPrint("CH%u (%s) UNSTABLE - jumping around by itself (floating / unconnected stick?). Muted until quiet. Try: sticktest, use %s off\r\n", ch + 1, who, who);
+            mute[ch] = true; quietT[ch] = now; lastP[ch] = u;
+            continue;
+        }
+        kftCliPrint("CH%-2u %-3s %4u -> %4u us\r\n", ch + 1, who, (unsigned)lastP[ch], (unsigned)u);
+        lastP[ch] = u; lastT[ch] = now;
+    }
+}
+
 void AnalogHandset::sampleAll()
 {
     // --- sticks ---
     for (auto &s : sticks)
     {
         int32_t raw = readRaw(s);
+        { int k = (int)(&s - sticks); if (raw < rawLo[k]) rawLo[k] = raw; if (raw > rawHi[k]) rawHi[k] = raw; }
         s.filt16 += ((raw << 4) - s.filt16) >> 2;          // 1/4 low-pass
         int32_t f = (s.filt16 + 8) >> 4;
         // auto-range: widen the calibrated travel when the stick goes further
@@ -584,7 +785,11 @@ void AnalogHandset::sampleAll()
     }
     else
     {
-        for (int i = 0; i < ST_COUNT; i++) v[stickInput[i]] = scaleStick(sticks[i]);
+        for (int i = 0; i < ST_COUNT; i++)
+        {
+            int in = stickInput[i];
+            v[in] = (((cfg.invMask >> (12 + in)) & 1u) || ((autoOffMask >> in) & 1u)) ? (in == IN_THR ? CH_LOW : CH_MID) : scaleStick(sticks[i]);   // disabled stick = neutral
+        }
     }
 
     for (int i = 0; i < 4; i++) v[IN_SWE + i] = readSwitch(switches[i], (cfg.invMask >> (IN_SWE + i)) & 1u);
@@ -610,9 +815,15 @@ void AnalogHandset::sampleAll()
     }
 
     // --- place the inputs on their channels ---
+    // Build the whole channel set in a LOCAL array and copy it over in one go. (Update 18 and older wrote the
+    // "nobody drives this channel" defaults into ChannelData first and the real values after: the 250 Hz radio
+    // interrupt could land in between and send CH3 = low, CH4/CH5-8 = mid, CH9-12 = low for one packet. The receiver
+    // showed that as channels jumping by themselves while the transmitter console showed nothing.)
+    uint32_t outCh[CRSF_NUM_CHANNELS];
     for (int ch = 0; ch < CRSF_NUM_CHANNELS; ch++)
-        ChannelData[ch] = (ch == 2 || (ch >= 8 && ch < 12)) ? CH_LOW : CH_MID;   // value of a channel nobody drives
-    for (int in = 0; in < IN_COUNT; in++) ChannelData[cfg.chan[in] - 1] = v[in];
+        outCh[ch] = (ch == 2 || (ch >= 8 && ch < 12)) ? CH_LOW : CH_MID;         // value of a channel nobody drives
+    for (int in = 0; in < IN_COUNT; in++) outCh[cfg.chan[in] - 1] = v[in];
+    for (int ch = 0; ch < CRSF_NUM_CHANNELS; ch++) ChannelData[ch] = outCh[ch];
 
     // --- console event messages: print only when a switch / button changes ---
     static bool evInit = false;
@@ -632,6 +843,9 @@ void AnalogHandset::sampleAll()
                 lastSw[i] = v[IN_SWE + i];
                 kftCliPrint("EVENT SW %c (CH%u) -> %s\r\n", 'E' + i, cfg.chan[IN_SWE + i],
                             lastSw[i] < 500 ? "LOW" : (lastSw[i] > 1500 ? "HIGH" : "MID"));
+                if (cfg.chan[IN_SWE + i] == 5 && lastSw[i] >= 500 && lastSw[i] <= 1500)
+                    kftCliPrint("NOTE: CH5 is a ONE-BIT channel in the radio packet (LOW/HIGH only). MID arrives as LOW. "
+                                "Put 3-position switches on CH6 or higher: map %c 6 (then cfg save)\r\n", 'e' + i);
             }
             if (btns[i].out != lastBtn[i])
             {
@@ -646,8 +860,10 @@ void AnalogHandset::sampleAll()
 
 void AnalogHandset::updateLeds()
 {
-    for (auto &b : btns) digitalWrite(b.led, b.out ? HIGH : LOW);
-    digitalWrite(KFT_PIN_LED_WIFI, InBindingMode ? HIGH : LOW);          // "LED_WIFI" = bind-mode indicator
+    for (int i = 0; i < 4; i++)
+        digitalWrite(btns[i].led, (outOverride[i] >= 0 ? outOverride[i] : btns[i].out) ? HIGH : LOW);
+    digitalWrite(KFT_PIN_LED_WIFI, (outOverride[4] >= 0 ? outOverride[4] : (int)InBindingMode) ? HIGH : LOW);   // "LED_WIFI" = bind-mode indicator
+    if (outOverride[5] >= 0) digitalWrite(GPIO_PIN_LED, outOverride[5] ? HIGH : LOW);                           // "Power_LED" manual test
 }
 
 void AnalogHandset::handleInput()
@@ -660,24 +876,47 @@ void AnalogHandset::handleInput()
     {
         lastSampleUs = nowUs;
         sampleAll();
+        pinWatchPoll();
         updateLeds();
         RCdataLastRecv = micros();
         if (RCdataCallback) RCdataCallback();
 
+        if (kftCliChatActive())
+        {
+            // while chatting, also announce stick movements (switches/buttons already print EVENT lines)
+            static uint16_t lastCh[ST_COUNT];
+            static uint32_t lastT[ST_COUNT];
+            static bool haveBase = false;
+            uint32_t tn = millis();
+            for (int i = 0; i < ST_COUNT; i++)
+            {
+                uint8_t ch = cfg.chan[stickInput[i]];
+                uint16_t v = ChannelData[ch - 1];
+                if (!haveBase) { lastCh[i] = v; lastT[i] = tn; continue; }
+                int d = (int)v - (int)lastCh[i];
+                if ((d >= 50 || d <= -50) && (tn - lastT[i]) >= 400)
+                {
+                    kftCliPrint("EVENT STICK %s (CH%u) -> %u us\r\n", inName[stickInput[i]], (unsigned)ch, (unsigned)CRSF_to_US(v));
+                    lastCh[i] = v; lastT[i] = tn;
+                }
+            }
+            haveBase = true;
+        }
         {
             static uint32_t lastStream = 0;
             uint32_t ms = millis();
-            if (kftCliStreamEnabled() && (ms - lastStream) >= 200)
+            if (kftCliStreamEnabled() && !kftCliStreamRaw()) quietStream(ms);
+            else if (kftCliStreamEnabled() && (ms - lastStream) >= 200)
             {
                 lastStream = ms;
-                kftCliPrint("RAW rx:%4d ry:%4d lx:%4d ly:%4d | CH1-16 %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u | LQ:%u RSSI:-%u\r\n",
+                kftCliPrint("RAW rx:%4d ry:%4d lx:%4d ly:%4d | CH1-16 %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u %4u | LQ:%u RSSI:%d dBm\r\n",
                       (int)((sticks[ST_RX].filt16 + 8) >> 4), (int)((sticks[ST_RY].filt16 + 8) >> 4),
                       (int)((sticks[ST_LX].filt16 + 8) >> 4), (int)((sticks[ST_LY].filt16 + 8) >> 4),
                       ChannelData[0], ChannelData[1], ChannelData[2], ChannelData[3],
                       ChannelData[4], ChannelData[5], ChannelData[6], ChannelData[7],
                       ChannelData[8], ChannelData[9], ChannelData[10], ChannelData[11],
                       ChannelData[12], ChannelData[13], ChannelData[14], ChannelData[15],
-                      lastLQ, lastRssi);
+                      lastLQ, (int)(int8_t)lastRssi);
             }
         }
 #if defined(KFT_STICK_DEBUG)
