@@ -91,7 +91,7 @@
 #define KFT_PIN_SW_H_P2         PB15
 
 // Push buttons A..D (active LOW) and their LEDs (active HIGH)
-#define KFT_PIN_BTN_A           PC6
+#define KFT_PIN_BTN_A           PC6 // single press 1 second pwm 1950, press for 3 second  1500  applies for all buttons 
 #define KFT_PIN_BTN_B           PC7
 #define KFT_PIN_BTN_C           PC8
 #define KFT_PIN_BTN_D           PC9

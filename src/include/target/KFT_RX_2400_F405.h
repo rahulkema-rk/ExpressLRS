@@ -35,10 +35,10 @@
 #define GPIO_PIN_DIO1           PC15
 #endif
 
-// !! HARDWARE NOTE: on the receiver schematic the nets TXEN_RF1 (U2 pin 9, TX_EN) and RXEN_RF1
-// !! (U2 pin 8, RX_EN) are NOT connected to any STM32 pin (PB8/PB9 are marked "no connect").
-// !! The E28-2G4M27SX needs both driven (PA / LNA enable, active high).  Fix on the PCB: wire
-// !! PB9 -> U2 pin 9 (TX_EN) and PB8 -> U2 pin 8 (RX_EN).  The firmware already drives these pins.
+// !! HARDWARE NOTE: on the receiver schematic the nets TXEN_RF1 (U2 pin 9, TX_EN) and RXEN_RF1  -  DONE
+// !! (U2 pin 8, RX_EN) are NOT connected to any STM32 pin (PB8/PB9 are marked "no connect").    -  DONE 
+// !! The E28-2G4M27SX needs both driven (PA / LNA enable, active high).  Fix on the PCB: wire   -  DONE
+// !! PB9 -> U2 pin 9 (TX_EN) and PB8 -> U2 pin 8 (RX_EN).  The firmware already drives these pins. - DONE
 #define GPIO_PIN_TX_ENABLE      PB9     // TXEN_RF1    (U2 pin 9)
 #define GPIO_PIN_RX_ENABLE      PB8     // RXEN_RF1    (U2 pin 8)
 
