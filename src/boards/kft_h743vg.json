@@ -1,0 +1,33 @@
+{
+  "build": {
+    "arduino": {
+      "variant_h": "variant_generic.h"
+    },
+    "core": "stm32",
+    "cpu": "cortex-m7",
+    "extra_flags": "-DSTM32H7 -DSTM32H7xx -DSTM32H743xx",
+    "f_cpu": "480000000L",
+    "framework_extra_flags": {
+      "arduino": "-DARDUINO_GENERIC_H743VGTX"
+    },
+    "mcu": "stm32h743vgt6",
+    "product_line": "STM32H743xx",
+    "variant": "STM32H7xx/H742V(G-I)(H-T)_H743V(G-I)(H-T)_H750VBT_H753VI(H-T)"
+  },
+  "connectivity": ["can"],
+  "debug": {
+    "jlink_device": "STM32H743VG",
+    "openocd_target": "stm32h7x",
+    "svd_path": "STM32H743.svd"
+  },
+  "frameworks": ["arduino", "cmsis", "stm32cube"],
+  "name": "KFT H743VGT6",
+  "upload": {
+    "maximum_ram_size": 524288,
+    "maximum_size": 1048576,
+    "protocol": "dfu",
+    "protocols": ["dfu", "stlink", "jlink", "cmsis-dap"]
+  },
+  "url": "https://www.st.com/en/microcontrollers-microprocessors/stm32h743vg.html",
+  "vendor": "KFT"
+}
