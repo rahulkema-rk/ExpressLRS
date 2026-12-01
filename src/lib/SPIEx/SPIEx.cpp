@@ -81,6 +81,16 @@ void ICACHE_RAM_ATTR SPIExClass::_transfer(uint8_t cs_mask, uint8_t *data, uint3
             dataPtr[i] = fifoPtr[i];
         }
     }
+#elif defined(KFT_MCU_H743)
+    // KFT H743 boards (Update 33): two radios on one SPI bus, software chip-selects.
+    // cs_mask bit 0 = radio 1 (GPIO_PIN_NSS), bit 1 = radio 2 (GPIO_PIN_NSS_2), both = write to both at once.
+    // The ELRS driver only ever READS from one radio at a time, so MISO is never driven by both modules.
+    const bool cs2 = (GPIO_PIN_NSS_2 != UNDEF_PIN) && (cs_mask & 2);
+    if (cs_mask & 1) digitalWrite(GPIO_PIN_NSS, LOW);
+    if (cs2) digitalWrite(GPIO_PIN_NSS_2, LOW);
+    transfer(data, size);
+    if (cs_mask & 1) digitalWrite(GPIO_PIN_NSS, HIGH);
+    if (cs2) digitalWrite(GPIO_PIN_NSS_2, HIGH);
 #else
     // only one (software-controlled) CS pin supported on STM32 devices, so set the state of the pin
     digitalWrite(GPIO_PIN_NSS, LOW);

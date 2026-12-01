@@ -14,19 +14,30 @@
     "product_line": "STM32H743xx",
     "variant": "STM32H7xx/H742V(G-I)(H-T)_H743V(G-I)(H-T)_H750VBT_H753VI(H-T)"
   },
-  "connectivity": ["can"],
+  "connectivity": [
+    "can"
+  ],
   "debug": {
     "jlink_device": "STM32H743VG",
     "openocd_target": "stm32h7x",
     "svd_path": "STM32H743.svd"
   },
-  "frameworks": ["arduino", "cmsis", "stm32cube"],
-  "name": "KFT H743VGT6",
+  "frameworks": [
+    "arduino",
+    "cmsis",
+    "stm32cube"
+  ],
+  "name": "KFT H743VGT6 (1 MB flash, code in bank 1)",
   "upload": {
     "maximum_ram_size": 524288,
-    "maximum_size": 1048576,
+    "maximum_size": 524288,
     "protocol": "dfu",
-    "protocols": ["dfu", "stlink", "jlink", "cmsis-dap"]
+    "protocols": [
+      "dfu",
+      "stlink",
+      "jlink",
+      "cmsis-dap"
+    ]
   },
   "url": "https://www.st.com/en/microcontrollers-microprocessors/stm32h743vg.html",
   "vendor": "KFT"

@@ -766,10 +766,17 @@ void RxConfig::Load()
 // The MAVLink bridge and the transmitter telemetry ratio are NOT touched (Update 28 behaviour).
 void RxConfig::KftFirstBoot()
 {
-    if (m_config.serial1Protocol_unused == 5)
+    // Update 33b (both receivers, F405 and H743 V2): marker 6 = SBUS default applied AND MAVLink bridge switched on once.
+    //   H743 V2: bridge on H2 pins 2/3, console PA9/PA10 stays free.
+    //   F405  : bridge on the console UART PA9/PA10 (console open for 6 s after each boot, then MAVLink).
+    // A board that already had the SBUS default (marker 5, Update 30..33) keeps its serial protocol; only the bridge is switched on.
+    // "mav off" later is kept (the marker stays 6).
+    if (m_config.serial1Protocol_unused == 6)
         return;
-    m_config.serialProtocol = PROTOCOL_SBUS;
-    m_config.serial1Protocol_unused = 5;
+    if (m_config.serial1Protocol_unused != 5)
+        m_config.serialProtocol = PROTOCOL_SBUS;
+    m_config.serial1Protocol |= 1;            // bridge ON, baud bits kept (0 = 57600)
+    m_config.serial1Protocol_unused = 6;
     m_modified = true;
     Commit();
 }

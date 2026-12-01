@@ -12,7 +12,7 @@
 //  it matches HSE_VALUE (+-3 %).  Otherwise it falls back to HSI/168 MHz and records
 //  that in kft_clock_status so the _DEBUG build can print it.  Never overclocks.
 // =============================================================================
-#if defined(TARGET_TX_KFT_T12) || defined(TARGET_RX_KFT_F405)
+#if (defined(TARGET_TX_KFT_T12) || defined(TARGET_RX_KFT_F405)) && !defined(KFT_MCU_H743)   // H743 boards: hal_kft_h743.cpp
 
 #include <Arduino.h>
 #include "stm32f4xx_hal.h"

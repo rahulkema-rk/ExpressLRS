@@ -15,8 +15,27 @@
 #include "KftChat.h"
 #include "KftSbus.h"
 #include "rx-serial/SerialMavlink.h"
+#include "stubborn_sender.h"
+#include "KftMavSched.h"
 
 extern "C" volatile uint8_t kft_clock_status;
+
+// ---- board differences (F405 receiver vs H743 receiver V2, Update 33) ----
+#if defined(KFT_RX_MAV_ON_H2)
+#define MAV_WRITE(p, n) kftMavPortWrite((const uint8_t *)(p), (n))    // H2 pins 3/2 (PA2/PA3), console stays alive
+#define MAV_READ()      kftMavPortRead()
+#define KFT_TARGET_NAME "KFT_RX_H743 (STM32H743VGT6, RX V2)"
+#else
+#define MAV_WRITE(p, n) kftUartRaw((p), (n))                         // the console UART PA9/PA10 itself
+#define MAV_READ()      kftUartRead()
+#define KFT_TARGET_NAME "KFT_RX_2400_F405"
+#endif
+#if !defined(KFT_TXT_SBUS_PIN)
+#define KFT_TXT_SBUS_PIN   "H2 pin 3 = PA2"
+#define KFT_TXT_CRSF_PINS  "H2 (PA2 = RX board TX -> flight controller RX, PA3 = from FC TX)"
+#define KFT_TXT_MAV_PINS   "console UART: PA9 -> FC TELEM RX, PA10 <- FC TELEM TX"
+#endif
+extern StubbornSender TelemetrySender;      // rx_main.cpp: the radio telemetry sender
 
 static bool streamOn = false;
 static bool streamRaw = false;
@@ -85,21 +104,26 @@ static const char *protoName()
 }
 
 static int rssiDbm() { return -(int)CRSF::LinkStatistics.uplink_RSSI_1; }
+static bool mavActive = false;
+static uint8_t mavOn();
 
 static void printStatus()
 {
     uint32_t hz = 1000000UL / ExpressLRS_currAirRate_Modparams->interval;
     uint32_t up = millis() / 1000;
-    pr("ELRS 3.5.0-kft  target KFT_RX_2400_F405   uptime %lu s\r\n", (unsigned long)up);
+    pr("ELRS 3.5.0-kft  target " KFT_TARGET_NAME "   KFT Update 33b   uptime %lu s\r\n", (unsigned long)up);
     pr("clock : status=%u (1=HSE ok) SYSCLK=%lu Hz\r\n", (unsigned)kft_clock_status, (unsigned long)SystemCoreClock);
     pr("link  : %s%s\r\n", stateName(), InBindingMode ? "   [BINDING MODE]" : "");
     pr("bound : %s   UID %02X:%02X:%02X:%02X:%02X:%02X\r\n", config.GetIsBound() ? "yes" : "no", UID[0], UID[1], UID[2], UID[3], UID[4], UID[5]);
     pr("radio : rate %lu Hz   LQ %u %%   RSSI %d dBm   SNR %d\r\n", (unsigned long)hz, (unsigned)CRSF::LinkStatistics.uplink_Link_quality, rssiDbm(), (int)CRSF::LinkStatistics.uplink_SNR);
     pr("radio rf: rx-irq %lu  bad-crc %lu  accepted %lu  (rx-irq stays 0 = nothing heard at all)\r\n", (unsigned long)kftCnt[KFT_C_IRQ_RX], (unsigned long)kftCnt[KFT_C_BADCRC], (unsigned long)kftCnt[KFT_C_PKT_OK]);
     if (config.GetSerialProtocol() == PROTOCOL_SBUS || config.GetSerialProtocol() == PROTOCOL_INVERTED_SBUS)
-        pr("serial: %s on H2 pin 3 = PA2 (100000 baud 8E2). Type  sbus  for frame counters\r\n", protoName());
+        pr("serial: %s on " KFT_TXT_SBUS_PIN " (100000 baud 8E2). Type  sbus  for frame counters\r\n", protoName());
     else
-        pr("serial: %s on H2  (PA2 = RX board TX -> flight controller RX, PA3 = from FC TX)\r\n", protoName());
+        pr("serial: %s on " KFT_TXT_CRSF_PINS "\r\n", protoName());
+#if defined(KFT_RX_MAV_ON_H2)
+    pr("mavlink bridge: %s on " KFT_TXT_MAV_PINS "\r\n", mavActive ? "RUNNING" : (mavOn() ? "ON (needs proto sbus)" : "off"));
+#endif
 }
 
 // Listen for 3 s and report radio energy + raw IRQ flags, WITHOUT relying on the DIO1 interrupt.
@@ -126,9 +150,15 @@ static void rfScan()
     pr("samples %d | RSSI inst dBm: min %d  max %d  avg %d\r\n", n, minR, maxR, n ? (int)(sumR / n) : 0);
     kftPollPause = false;
     pr("IRQ flags seen 0x%04X | preamble-detect %d  sync-valid %d  rx-done %d | DIO1 pin high %d times\r\n", irqSeen, preamble, syncOk, rxdone, dioHigh);
+#if defined(KFT_MCU_H743)
+    pr("RF1: RX_EN PB8=%d TX_EN PB9=%d BUSY PE0=%d\r\n", (int)digitalRead(GPIO_PIN_RX_ENABLE), (int)digitalRead(GPIO_PIN_TX_ENABLE), KFT_BUSY_LEVEL());
+    pr("%s", "reading: RSSI around -100 and no flags = nothing received; max above about -80 = energy from the TX is arriving;\r\n"
+             "flags set but DIO1 never high = DIO1 track (RF1: PB5) problem; no energy at all = RX_EN track/antenna/TX side.\r\n");
+#else
     pr("RX_EN PB8=%d TX_EN PB9=%d BUSY(not used)=%d\r\n", (int)digitalRead(GPIO_PIN_RX_ENABLE), (int)digitalRead(GPIO_PIN_TX_ENABLE), KFT_BUSY_LEVEL());
     pr("%s", "reading: RSSI around -100 and no flags = nothing received; max above about -80 = energy from the TX is arriving;\r\n"
              "flags set but DIO1 never high = DIO1 wire (PC15) problem; no energy at all = RX_EN wire/antenna/TX side.\r\n");
+#endif
 }
 
 static void printHelp()
@@ -140,13 +170,18 @@ static void printHelp()
     pr("%s", "  sbus [selftest] [map on|off] [sticks hold|live] [test on|off] [watch on|off]  SBUS counters / last frame; map = PWM 1051-1551-1951; watch = print SBUS output changes\r\n");
     pr("%s", "  stream on|raw|off  on = line only when a channel CHANGES (quiet); raw = all channels 5 times a second; any key stops\r\n");
     pr("%s", "  events on|off  print a line when CH5-CH16 change (default on; sticks CH1-4 not printed)\r\n");
-    pr("%s", "  cw             30 s test carrier at 2440 MHz (then reboot)\r\n");
-    pr("%s", "  rssi           listen on 2440 MHz and print signal strength (then reboot)\r\n");
+    pr("%s", "  radio [diversity|gemini]  two-module receive mode (default diversity)\r\n");
+    pr("%s", "  cw [1|2]       30 s test carrier at 2440 MHz from RF module 1 (default) or 2 (then reboot)\r\n");
+    pr("%s", "  rssi [1|2]     listen on 2440 MHz with RF module 1 or 2 and print signal strength (then reboot)\r\n");
     pr("%s", "  rf             E28 radio self-test result + live BUSY/DIO1/TX_EN/RX_EN levels\r\n");
     pr("%s", "  rfscan         listen 3 s: radio energy (RSSI) and raw interrupt flags, bypassing DIO1\r\n");
     pr("%s", "  boot           show the start-up messages again\r\n");
     pr("%s", "  bind           enter binding mode (same as 3 quick power cycles)\r\n");
+#if defined(KFT_RX_MAV_ON_H2)
+    pr("%s", "  mav [on|off|baud N|sniff]  MAVLink bridge: FC TELEM port on H2 pins 2/3 <-> radio <-> transmitter USB-C COM port (console stays on)\r\n");
+#else
     pr("%s", "  mav [on|off|baud N]  MAVLink bridge: flight-controller TELEM port <-> radio <-> transmitter USB-C COM port (uses THIS console UART, console is off while it runs)\r\n");
+#endif
     pr("%s", "  reboot         reset the MCU\r\n");
 }
 
@@ -157,6 +192,9 @@ static void printHelp()
 //   (a console line inside the MAVLink stream would corrupt it).  Every boot the console stays open for 6 s:
 //   type  mav off  in that window to get the console back for good.
 //
+//   Update 32: see KftMavSched.h.  RC channels and parameters travel as compact items (rebuilt into normal MAVLink frames
+//   by the transmitter), RC_CHANNELS gets its own lane, the parameter download keeps 3 requests in flight.
+//   (The text below describes the queues that still exist.)
 //   The radio carries only about 600 bytes per second, the flight controller can send 5000+, so frames are sorted:
 //     A  urgent    heartbeat (1/s), command acks, status texts, mission items   -> small queue, sent first
 //     B  parameters (PARAM_VALUE)                                               -> 44 KB queue, nothing is dropped,
@@ -166,9 +204,9 @@ static void printHelp()
 //   Whole frames only, so the stream never breaks in the middle of a message.
 // =====================================================================================================
 static const uint32_t MAV_BAUDS[8] = {57600, 115200, 230400, 460800, 9600, 19200, 38400, 4800};
-static bool mavPending = false, mavActive = false;
+static bool mavPending = false;
 static uint32_t mavWindowEnd = 0, mavWinBytes = 0;
-static uint32_t mavFcFrames = 0, mavFromFc = 0, mavToFc = 0, mavFramesUp = 0, mavDropA = 0, mavDropB = 0, mavDropC = 0, mavLastDown = 0;
+static uint32_t mavFcFrames = 0, mavFromFc = 0, mavToFc = 0, mavFramesUp = 0, mavLastDown = 0;
 static uint8_t rsStage = 0;
 static void mavChatReply();
 static uint8_t mavFrame[300];
@@ -176,66 +214,15 @@ static uint16_t mavFrameLen = 0, mavFrameNeed = 0;
 static uint8_t mavOn() { return config.GetKftMav() & 1; }
 static uint32_t mavBaud() { return MAV_BAUDS[(config.GetKftMav() >> 1) & 7]; }
 
-template <uint32_t N> struct FrameQ
-{
-    uint8_t buf[N];
-    uint32_t head = 0, tail = 0, used = 0, count = 0;
-    bool push(const uint8_t *f, uint16_t n)
-    {
-        if (used + n + 2 > N) return false;
-        put(n & 0xFF); put(n >> 8);
-        for (uint16_t i = 0; i < n; i++) put(f[i]);
-        used += n + 2; count++;
-        return true;
-    }
-    uint16_t peek() const { return count ? (uint16_t)(buf[tail] | (buf[(tail + 1) % N] << 8)) : 0; }
-    uint16_t pop(uint8_t *dst)
-    {
-        if (!count) return 0;
-        uint16_t n = peek();
-        tail = (tail + 2) % N;
-        for (uint16_t i = 0; i < n; i++) { dst[i] = buf[tail]; tail = (tail + 1) % N; }
-        used -= n + 2; count--;
-        return n;
-    }
-    void clear() { head = tail = used = count = 0; }
-private:
-    void put(uint8_t b) { buf[head] = b; head = (head + 1) % N; }
-};
-static FrameQ<1536> mavQa;       // urgent
-static FrameQ<44000> mavQb;      // parameters (the paced download keeps it short; the size is the safety net if the flight controller floods)
-struct MavSlot { uint8_t len; uint8_t d[104]; bool pend; bool used; uint32_t id; uint32_t lastMs; };
-static MavSlot mavSlot[64];      // newest frame per message type
-static uint32_t mavLastHb = 0;
-
-static uint32_t mavMsgId(const uint8_t *f) { return (f[0] == 0xFD) ? (uint32_t)(f[7] | (f[8] << 8) | (f[9] << 16)) : (uint32_t)f[5]; }
-static bool mavUrgent(uint32_t id)
-{
-    switch (id)
-    {
-    case 77: case 253: case 148: case 39: case 40: case 41: case 42: case 43: case 44: case 45: case 46: case 47:
-    case 51: case 52: case 53: case 54: case 55: return true;
-    default: return false;
-    }
-}
-static uint32_t mavInterval(uint32_t id)
-{
-    switch (id)
-    {
-    case 65: return 250;      // RC_CHANNELS (Mission Planner Radio Calibration)
-    case 30: return 400;      // ATTITUDE
-    case 1:  return 1000;     // SYS_STATUS
-    case 24: return 1000;     // GPS_RAW_INT
-    default: return 800;
-    }
-}
+static kftsched::Sched S;        // queues, RC lane, compact items, parameter pacer (all zero at start)
+static uint32_t mavLastStreamReq = 0;
+static uint32_t mavMsgId(const uint8_t *f) { return kftsched::msgId(f); }
+static void mavConfigure(bool legacy) { S.legacy = legacy; S.px.configure(legacy); S.reset(); S.px.active = false; }
 
 
 // ---- frames this receiver sends to the flight controller itself ---------------------------------------------
 static uint16_t x25(uint16_t crc, uint8_t b) { uint8_t t = b ^ (uint8_t)(crc & 0xFF); t ^= (uint8_t)(t << 4); return (uint16_t)((crc >> 8) ^ ((uint16_t)t << 8) ^ ((uint16_t)t << 3) ^ (t >> 4)); }
 static uint8_t mavSeqOut = 0;
-static uint8_t fcSys = 0, fcComp = 0;                                  // learned from the flight controller heartbeat
-static uint32_t mavLastRc = 0, mavLastStreamReq = 0, mavRcFrames = 0;
 // MAVLink 1 frame from "ground station" 255/190 to the flight controller
 static void mavToFcFrame(uint8_t msgid, const uint8_t *pl, uint8_t len, uint8_t extra)
 {
@@ -246,77 +233,48 @@ static void mavToFcFrame(uint8_t msgid, const uint8_t *pl, uint8_t len, uint8_t 
     for (int i = 1; i < 6 + len; i++) crc = x25(crc, f[i]);
     crc = x25(crc, extra);
     f[6 + len] = (uint8_t)(crc & 0xFF); f[7 + len] = (uint8_t)(crc >> 8);
-    kftUartRaw(f, 8 + len);
+    MAV_WRITE(f, 8 + len);
     mavToFc += 8 + len;
 }
 static void mavReqStream(uint8_t stream, uint16_t hz)                  // REQUEST_DATA_STREAM (66)
 {
-    uint8_t pl[6] = { (uint8_t)(hz & 0xFF), (uint8_t)(hz >> 8), fcSys, fcComp, stream, 1 };
+    uint8_t pl[6] = { (uint8_t)(hz & 0xFF), (uint8_t)(hz >> 8), S.sys, S.comp, stream, 1 };
     mavToFcFrame(66, pl, 6, 148);
 }
 static void mavReqParamIdx(uint16_t idx)                               // PARAM_REQUEST_READ (20) by index
 {
-    uint8_t pl[20] = { (uint8_t)(idx & 0xFF), (uint8_t)(idx >> 8), fcSys, fcComp };
+    uint8_t pl[20] = { (uint8_t)(idx & 0xFF), (uint8_t)(idx >> 8), S.sys, S.comp };
     memset(pl + 4, 0, 16);
     mavToFcFrame(20, pl, 20, 214);
 }
 
-// Paced parameter download.  Mission Planner asks for the whole list (PARAM_REQUEST_LIST).  Letting the flight
-// controller push all ~1500 parameters at 57600 baud would overflow any buffer here (the radio takes ~16 per second),
-// so the receiver asks for them one by one, only as fast as the radio can carry them.  Nothing is lost, nothing is
-// re-requested.  Mission Planner sees the same PARAM_VALUE frames in the same order.
-static bool pxActive = false, pxAwait = false, pxGot = false, pxFailed = false, pxFinished = false;
-static uint16_t pxNext = 0, pxCount = 0xFFFF;
-static uint32_t pxReqMs = 0, pxProgressMs = 0, pxStarted = 0, pxDone = 0;
-static void pxStart()
-{
-    if (pxActive) return;                                              // Mission Planner repeats its request: already running
-    uint32_t now = millis();
-    // a download that was interrupted a moment ago continues where it stopped; anything else starts at parameter 0
-    if (pxFinished || pxNext >= pxCount || now - pxProgressMs > 60000) { pxNext = 0; pxCount = 0xFFFF; }
-    pxFinished = false; pxActive = true; pxAwait = false; pxGot = false; pxStarted = pxProgressMs = now; pxDone = 0;
-}
+// Paced parameter download (KftMavSched.h, Pacer): Mission Planner asks for the whole list (PARAM_REQUEST_LIST); the receiver asks the
+// flight controller for the parameters by index, 3 requests in flight, only as fast as the radio can carry them.
+static void pxStart() { S.px.start(millis()); }
 static void pxTick()
 {
-    if (!pxActive) return;
     uint32_t now = millis();
-    if (connectionState != connected) { pxActive = false; return; }
-    if (!pxGot && now - pxStarted > 3000)
+    uint16_t idx;
+    for (int k = 0; k < 4; k++)
     {
-        // the flight controller does not answer single-parameter requests: give up the paced download for good and let
-        // the flight controller send the whole list itself, exactly as Update 24 did
-        pxFailed = true; pxActive = false;
-        uint8_t pl[2] = { fcSys, fcComp };
-        mavToFcFrame(21, pl, 2, 159);
-        return;
-    }
-    if (now - pxProgressMs > 8000) { pxActive = false; return; }       // stalled: Mission Planner will ask again
-    if (pxAwait && now - pxReqMs < 500) return;                        // waiting for the answer to the last request
-    if (mavQb.count >= 8) return;                                      // radio still busy with earlier parameters
-    mavReqParamIdx(pxNext);
-    pxAwait = true; pxReqMs = now;
-}
-static void pxOnParam(const uint8_t *f)                                // a PARAM_VALUE came from the flight controller
-{
-    const uint8_t *p = (f[0] == 0xFD) ? f + 10 : f + 6;
-    uint8_t plen = f[1];
-    if (plen < 8) return;
-    uint16_t cnt = (uint16_t)(p[4] | (p[5] << 8)), idx = (uint16_t)(p[6] | (p[7] << 8));
-    if (!pxActive) return;
-    pxCount = cnt;
-    if (idx == pxNext)
-    {
-        pxGot = true; pxNext++; pxAwait = false; pxProgressMs = millis();
-        if (pxNext >= pxCount) { pxActive = false; pxFinished = true; pxDone = millis(); }
+        kftsched::Pacer::Act a = S.px.tick(now, connectionState == connected, S.qb.count, &idx);
+        if (a == kftsched::Pacer::A_REQ) mavReqParamIdx(idx);
+        else if (a == kftsched::Pacer::A_LIST)       // the flight controller does not answer single requests: it sends the whole list itself
+        {
+            uint8_t pl[2] = { S.sys, S.comp };
+            mavToFcFrame(21, pl, 2, 159);
+            break;
+        }
+        else break;
     }
 }
 // make sure the flight controller streams RC_CHANNELS (Mission Planner Radio Calibration) even if the request of
 // Mission Planner was lost on the way.  A real request, the same one a ground station sends.
 static void mavAutoStreams()
 {
-    if (!fcSys || connectionState != connected) return;
+    if (!S.sys || connectionState != connected) return;
     uint32_t now = millis();
-    bool rcSilent = (mavLastRc == 0) || (now - mavLastRc > 4000);
+    bool rcSilent = (S.lastRcMs == 0) || (now - S.lastRcMs > 4000);
     if (rcSilent && (mavLastStreamReq == 0 || now - mavLastStreamReq > 6000))
     {
         mavLastStreamReq = now;
@@ -329,33 +287,7 @@ static void mavAutoStreams()
 static void mavSendFrame(const uint8_t *f, uint16_t n)
 {
     if (connectionState != connected) return;
-    uint32_t id = mavMsgId(f), now = millis();
-    if (id == 65) { mavLastRc = now; mavRcFrames++; }
-    if (id == 0)                                       // heartbeat: at most one per 900 ms
-    {
-        if (!fcSys)
-        {
-            uint8_t sy = (f[0] == 0xFD) ? f[5] : f[3], co = (f[0] == 0xFD) ? f[6] : f[4];
-            const uint8_t *p = (f[0] == 0xFD) ? f + 10 : f + 6;
-            if (f[1] >= 5 && co == 1 && p[4] != 6 && p[4] != 18) { fcSys = sy; fcComp = co; }    // autopilot, not a GCS / companion
-        }
-        if (now - mavLastHb < 900) return;
-        mavLastHb = now;
-        if (!mavQa.push(f, n)) mavDropA++;
-    }
-    else if (id == 22) { pxOnParam(f); if (!mavQb.push(f, n)) mavDropB++; }
-    else if (mavUrgent(id)) { if (!mavQa.push(f, n)) mavDropA++; }
-    else
-    {
-        int si = -1;
-        for (int i = 0; i < 64; i++) { if (mavSlot[i].used && mavSlot[i].id == id) { si = i; break; } }
-        if (si < 0) for (int i = 0; i < 64; i++) { if (!mavSlot[i].used) { si = i; mavSlot[i].used = true; mavSlot[i].id = id; mavSlot[i].pend = false; mavSlot[i].lastMs = 0; break; } }
-        if (si < 0) { mavDropC++; return; }
-        MavSlot &sl = mavSlot[si];
-        if (n > sizeof(sl.d)) { mavDropC++; return; }
-        if (sl.pend) mavDropC++;                       // an older frame of this type was never sent: replaced by the newer one
-        memcpy(sl.d, f, n); sl.len = (uint8_t)n; sl.id = id; sl.pend = true;
-    }
+    S.fromFc(f, n, millis());
 }
 
 static void mavFeed(uint8_t b)
@@ -382,31 +314,19 @@ static void mavFeed(uint8_t b)
     else if (mavFrameLen >= sizeof(mavFrame)) mavFrameLen = 0;
 }
 
-// move the next frame (urgent, then parameters, then the oldest due stream frame) into the radio telemetry FIFO.
-// Only a little is kept in the FIFO so that an urgent frame never waits behind a long backlog.
+// Move the next pieces (urgent frames, compact items, parameters, stream frames) into the radio telemetry FIFO.
+// Update 32: when the radio sender is idle and the FIFO empty, a short chunk (about 40 bytes) is composed right now, so the newest RC
+// values go out instead of values that waited behind 70 bytes.  Legacy (Update 31) keeps the FIFO filled to 70 bytes.
 static void mavSchedule()
 {
-    if (connectionState != connected) { mavQa.clear(); mavQb.clear(); for (auto &sl : mavSlot) sl.pend = false; pxActive = false; mavLastRc = 0; mavLastStreamReq = 0; return; }
+    if (connectionState != connected) { S.reset(); S.px.active = false; S.lastRcMs = 0; mavLastStreamReq = 0; return; }
     uint32_t now = millis();
     uint8_t tmp[300];
-    while (mavlinkInputBuffer.size() < 70)
+    if (!S.legacy && (TelemetrySender.IsActive() || mavlinkInputBuffer.size() != 0)) return;
+    uint32_t target = S.legacy ? 70 : 40;
+    while (mavlinkInputBuffer.size() < target)
     {
-        uint16_t n = 0;
-        if (mavQa.count) n = mavQa.pop(tmp);
-        else if (mavQb.count) n = mavQb.pop(tmp);
-        else
-        {
-            int best = -1; uint32_t bestAge = 0;
-            for (int i = 0; i < 64; i++)
-            {
-                if (!mavSlot[i].used || !mavSlot[i].pend) continue;
-                uint32_t age = now - mavSlot[i].lastMs;
-                if (age >= mavInterval(mavSlot[i].id) && (best < 0 || age > bestAge)) { best = i; bestAge = age; }
-            }
-            if (best < 0) break;
-            n = mavSlot[best].len; memcpy(tmp, mavSlot[best].d, n);
-            mavSlot[best].pend = false; mavSlot[best].lastMs = now;
-        }
+        uint16_t n = S.next(now, tmp);
         if (!n) break;
         mavlinkInputBuffer.atomicPushBytes(tmp, n);
         mavFramesUp++;
@@ -415,6 +335,19 @@ static void mavSchedule()
 
 static void mavStart()
 {
+    mavConfigure(false);
+#if defined(KFT_RX_MAV_ON_H2)
+    mavPending = false;
+    if (config.GetSerialProtocol() != PROTOCOL_SBUS && config.GetSerialProtocol() != PROTOCOL_INVERTED_SBUS)
+    {
+        pr("\r\nMAVLink bridge NOT started: H2 pins 2/3 are used by %s. Type  proto sbus  (SBUS then goes to H2 pin 1) to free them.\r\n> ", protoName());
+        return;
+    }
+    kftMavPortBegin(mavBaud());
+    mavActive = true;
+    pr("\r\nMAVLink bridge RUNNING at %lu baud on " KFT_TXT_MAV_PINS ". This console stays on.\r\n> ", (unsigned long)mavBaud());
+    return;
+#endif
     pr("\r\nMAVLink bridge starting at %lu baud. Console is now OFF. (To see what the flight controller sends, stay in the console and type  mav sniff  - or, with the bridge running, type  mav rx  on the TRANSMITTER console.)\r\n",
        (unsigned long)mavBaud());
     for (int i = 0; i < 30; i++) { kftUartPoll(); delay(3); }
@@ -432,8 +365,8 @@ static uint32_t upLastMs = 0;
 static void upComplete()
 {
     uint32_t id = mavMsgId(upF);
-    if (id == 21 && fcSys && !pxFailed) { pxStart(); return; }
-    kftUartRaw(upF, upLen);
+    if (id == 21 && S.sys && !S.px.failed) { pxStart(); return; }
+    MAV_WRITE(upF, upLen);
     mavToFc += upLen;
 }
 static void upByte(uint8_t b)
@@ -441,14 +374,14 @@ static void upByte(uint8_t b)
     if (upLen == 0)
     {
         if (b == 0xFD || b == 0xFE) { upF[0] = b; upLen = 1; upNeed = 0; upLastMs = millis(); }
-        else { kftUartRaw(&b, 1); mavToFc++; }
+        else { MAV_WRITE(&b, 1); mavToFc++; }
         return;
     }
     upF[upLen++] = b; upLastMs = millis();
     if (upLen == 2) upNeed = (upF[0] == 0xFD) ? (uint16_t)(12 + upF[1]) : (uint16_t)(8 + upF[1]);
     else if (upLen == 3 && upF[0] == 0xFD && (upF[2] & 1)) upNeed += 13;
     if (upNeed && upLen >= upNeed) { upComplete(); upLen = 0; }
-    else if (upLen >= sizeof(upF)) { kftUartRaw(upF, upLen); mavToFc += upLen; upLen = 0; }
+    else if (upLen >= sizeof(upF)) { MAV_WRITE(upF, upLen); mavToFc += upLen; upLen = 0; }
 }
 
 static void mavChatServe();
@@ -456,11 +389,13 @@ static void mavPoll()
 {
     int c;
     uint16_t guard = 0;
-    while ((c = kftUartRead()) >= 0 && guard++ < 400) mavFeed((uint8_t)c);
+    while ((c = MAV_READ()) >= 0 && guard++ < 400) mavFeed((uint8_t)c);
     mavSchedule();
     pxTick();
     mavAutoStreams();
-    mavChatServe();
+#if !defined(KFT_RX_MAV_ON_H2)
+    mavChatServe();          // (H743: the console keeps running, chatPoll() answers the transmitter instead)
+#endif
     for (int r = 0; r < 4; r++)
     {
         uint16_t sz = mavlinkOutputBuffer.size();
@@ -473,7 +408,10 @@ static void mavPoll()
         for (uint16_t i = 0; i < sz; i++) upByte(tmp[i]);
         mavLastDown = millis();
     }
-    if (upLen && millis() - upLastMs > 500) { kftUartRaw(upF, upLen); mavToFc += upLen; upLen = 0; }   // half frame that never finished
+    if (upLen && millis() - upLastMs > 500) { MAV_WRITE(upF, upLen); mavToFc += upLen; upLen = 0; }   // half frame that never finished
+#if defined(KFT_RX_MAV_ON_H2)
+    kftMavPortPoll();
+#endif
     kftUartPoll();
 }
 
@@ -518,6 +456,13 @@ static bool sniffWait = false;
 static uint32_t sniffWaitEnd = 0, sniffBaud = 57600;
 static void sniffStart(uint32_t baud)
 {
+#if defined(KFT_RX_MAV_ON_H2)
+    if (config.GetSerialProtocol() != PROTOCOL_SBUS && config.GetSerialProtocol() != PROTOCOL_INVERTED_SBUS)
+    { pr("sniff needs H2 pins 2/3 free: type  proto sbus  first (now %s)\r\n", protoName()); return; }
+    pr("Sniff: listening 10 s on H2 pin 2 (PA3, from the flight-controller TELEM TX) at %lu baud. The console stays on; the result follows.\r\n", (unsigned long)baud);
+    sniffBaud = baud; sniffWait = true; sniffWaitEnd = millis();
+    return;
+#endif
     pr("Sniff starts in 10 s, then listens 10 s on PA10 at %lu baud (the console is silent while it listens; the result is printed on PA9 afterwards).\r\n"
        "  NOW: remove the USB-TTL converter wire that goes to PA10 (keep the converter wire from PA9 and GND), and connect the flight controller TELEM TX to PA10. Flight controller powered and booted.\r\n", (unsigned long)baud);
     sniffBaud = baud; sniffWait = true; sniffWaitEnd = millis() + 10000;
@@ -527,22 +472,35 @@ static void sniffBegin()
     sniffWait = false;
     for (int i = 0; i < 40; i++) { kftUartPoll(); delay(3); }
     sniffBytes = sniffStarts = sniffFrames = sniffHb = sniffHbOk = 0; sniffLen = 0; sniffSys = sniffComp = sniffType = 0;
+#if defined(KFT_RX_MAV_ON_H2)
+    kftMavPortBegin(sniffBaud);
+#else
     kftUartMute(true);
     kftUartSetBaud(sniffBaud);
+#endif
     sniffOn = true; sniffEnd = millis() + 10000;
 }
 static void sniffPoll()
 {
     int c; uint16_t g = 0;
-    while ((c = kftUartRead()) >= 0 && g++ < 400) sniffByte((uint8_t)c);
+    while ((c = MAV_READ()) >= 0 && g++ < 400) sniffByte((uint8_t)c);
     if ((int32_t)(millis() - sniffEnd) < 0) return;
     sniffOn = false;
+#if defined(KFT_RX_MAV_ON_H2)
+    kftMavPortEnd();
+#else
     kftUartSetBaud(115200);
     kftUartMute(false);
+#endif
     pr("\r\nSNIFF RESULT: %lu bytes, %lu frame starts, %lu complete MAVLink frames, %lu heartbeats (%lu with a correct CRC)\r\n",
        (unsigned long)sniffBytes, (unsigned long)sniffStarts, (unsigned long)sniffFrames, (unsigned long)sniffHb, (unsigned long)sniffHbOk);
     if (sniffHbOk) pr("  PASS: the flight controller talks MAVLink to this receiver: system id %u, component %u, vehicle type %u. The wires and the baud are right.\r\n", (unsigned)sniffSys, (unsigned)sniffComp, (unsigned)sniffType);
+#if defined(KFT_RX_MAV_ON_H2)
+    else if (sniffBytes == 0) pr("  FAIL: not a single byte arrived on H2 pin 2 (PA3). Causes in order: (1) flight controller not powered / not yet booted (wait 20 s and repeat), (2) TX and RX not crossed (FC TELEM TX must go to H2 pin 2, FC TELEM RX to H2 pin 3), (3) the flight controller port is not MAVLink: SERIALx_PROTOCOL must be 2, (4) no common GND (H2 pin 4).\r\n");
+#endif
+#if !defined(KFT_RX_MAV_ON_H2)
     else if (sniffBytes == 0) pr("  FAIL: not a single byte arrived on PA10. Causes in order: (1) flight controller not powered / not yet booted (wait 20 s and repeat), (2) TX and RX wires not crossed (FC TELEM TX must go to receiver PA10, FC TELEM RX to PA9), (3) a USB-TTL converter is still connected to PA10, (4) the flight controller port is not MAVLink: SERIALx_PROTOCOL must be 2, (5) no common GND.\r\n");
+#endif
     else pr("  FAIL: bytes arrive but no valid MAVLink heartbeat. Most likely the baud is different: SERIALx_BAUD 57 = 57600 (receiver default). Try  mav sniff 115200  (and SERIALx_BAUD 115), or another value.\r\n");
 }
 
@@ -553,18 +511,19 @@ static void mavChatReply()
     char line[48];
     switch (rsStage)
     {
-    case 1: snprintf(line, sizeof(line), "RX Update 31 bridge %s %lu", mavActive ? "RUNNING" : (mavOn() ? "on,wait" : "OFF"), (unsigned long)mavBaud()); break;
+    case 1: snprintf(line, sizeof(line), "RX U33b bridge %s %lu", mavActive ? "RUNNING" : (mavOn() ? "on,wait" : "OFF"), (unsigned long)mavBaud()); break;
     case 2: snprintf(line, sizeof(line), "from FC %lu B %lu frames", (unsigned long)mavFromFc, (unsigned long)mavFcFrames); break;
-    case 3: snprintf(line, sizeof(line), "FC id %u/%u RC frames %lu", (unsigned)fcSys, (unsigned)fcComp, (unsigned long)mavRcFrames); break;
+    case 3: snprintf(line, sizeof(line), "FC id %u/%u RC frames %lu", (unsigned)S.sys, (unsigned)S.comp, (unsigned long)S.rcFrames); break;
     case 4: snprintf(line, sizeof(line), "to FC %lu B, up frames %lu", (unsigned long)mavToFc, (unsigned long)mavFramesUp); break;
-    default: snprintf(line, sizeof(line), "params %s %u/%u", pxFailed ? "raw" : (pxActive ? "run" : (pxFinished ? "done" : "idle")), (unsigned)pxNext, (unsigned)(pxCount == 0xFFFF ? 0 : pxCount)); break;
+    case 5: snprintf(line, sizeof(line), "params %s %u/%u", S.px.failed ? "raw" : (S.px.active ? "run" : (S.px.finished ? "done" : "idle")), (unsigned)S.px.next, (unsigned)(S.px.count == 0xFFFF ? 0 : S.px.count)); break;
+    default: snprintf(line, sizeof(line), "%s R%lu P%lu S%lu", S.legacy ? "legacy" : "compact", (unsigned long)S.nRcItems, (unsigned long)S.nPrmItems, (unsigned long)(S.savedBytes / 1000)); break;
     }
-    if (kftChatSubmit(line) == KFT_CHAT_OK) { rsStage++; if (rsStage > 5) rsStage = 0; }
+    if (kftChatSubmit(line) == KFT_CHAT_OK) { rsStage++; if (rsStage > 6) rsStage = 0; }
 }
 static void mavChatServe()
 {
     char msg[40];
-    while (kftChatTakeIn(msg, sizeof(msg))) { if (!strcmp(msg, "?mav")) rsStage = 1; }
+    while (kftChatTakeIn(msg, sizeof(msg))) { if (!strcmp(msg, "?mav")) rsStage = 1; else if (!strcmp(msg, "?pk0")) mavConfigure(false); else if (!strcmp(msg, "?pk1")) mavConfigure(true); }
     kftChatTakeEvent();
     mavChatReply();
 }
@@ -573,26 +532,32 @@ static void mavCommand(const char *arg, const char *arg2)
 {
     if (!arg)
     {
-        pr("KFT firmware: Update 31\r\n");
+        pr("KFT firmware: Update 33b (" KFT_TARGET_NAME ")\r\n");
         pr("MAVLink bridge: %s, baud %lu, now %s\r\n", mavOn() ? "ON (saved)" : "OFF", (unsigned long)mavBaud(), mavActive ? "RUNNING" : (mavPending ? "starting after the 6 s window" : "not running (console mode)"));
         pr("  from flight controller %lu bytes, frames sent to the radio %lu, dropped: urgent %lu, parameters %lu, replaced stream frames %lu, written to flight controller %lu bytes\r\n",
-           (unsigned long)mavFromFc, (unsigned long)mavFramesUp, (unsigned long)mavDropA, (unsigned long)mavDropB, (unsigned long)mavDropC, (unsigned long)mavToFc);
-        pr("  flight controller id %u/%u, RC_CHANNELS frames %lu, parameter download: %s (next %u of %u)\r\n", (unsigned)fcSys, (unsigned)fcComp, (unsigned long)mavRcFrames,
-           pxFailed ? "paced mode failed -> flight controller sends the list itself" : (pxActive ? "running" : (pxFinished ? "finished" : "idle")), (unsigned)pxNext, (unsigned)(pxCount == 0xFFFF ? 0 : pxCount));
+           (unsigned long)mavFromFc, (unsigned long)mavFramesUp, (unsigned long)S.dropA, (unsigned long)S.dropB, (unsigned long)S.dropC, (unsigned long)mavToFc);
+        pr("  flight controller id %u/%u, RC_CHANNELS frames %lu, parameter download: %s (next %u of %u)\r\n", (unsigned)S.sys, (unsigned)S.comp, (unsigned long)S.rcFrames,
+           S.px.failed ? "paced mode failed -> flight controller sends the list itself" : (S.px.active ? "running" : (S.px.finished ? "finished" : "idle")), (unsigned)S.px.next, (unsigned)(S.px.count == 0xFFFF ? 0 : S.px.count));
+        pr("  mode %s: RC items %lu, parameter items %lu (saved %lu bytes), raw parameters %lu\r\n", S.legacy ? "LEGACY (Update 31 style)" : "COMPACT", (unsigned long)S.nRcItems, (unsigned long)S.nPrmItems, (unsigned long)S.savedBytes, (unsigned long)S.nPrmRaw);
         pr("  link %s. Usage: mav sniff [baud] | mav on | mav off | mav baud 4800|9600|19200|38400|57600|115200|230400|460800  (saved to flash, then the board reboots)\r\n", connectionState == connected ? "CONNECTED" : "not connected");
     }
     else if (!strcmp(arg, "sniff"))
     {
-        if (mavActive) pr("the bridge is running: the console is off. Use  mav rx  on the transmitter console instead.\r\n");
+        if (mavActive) pr("the bridge is running (it owns the flight-controller port). Use  mav rx  on the transmitter console instead.\r\n");
         else sniffStart(arg2 ? (uint32_t)strtoul(arg2, nullptr, 10) : mavBaud());
     }
+    else if (!strcmp(arg, "compact")) { bool off = arg2 && !strcmp(arg2, "off"); mavConfigure(off); pr("compact items %s (until the next reboot)\r\n", off ? "OFF: Update 31 style raw frames" : "ON"); }
     else if (!strcmp(arg, "on") || !strcmp(arg, "off"))
     {
         bool on = !strcmp(arg, "on");
         config.SetKftMav((config.GetKftMav() & 0x0E) | (on ? 1 : 0));
         mavPending = false;
         rebootAtMs = millis() + 1500;
+#if defined(KFT_RX_MAV_ON_H2)
+        pr("MAVLink bridge %s. Saved. Rebooting in about 2 s...\r\n", on ? "ON: after the reboot it runs on " KFT_TXT_MAV_PINS " (needs proto sbus); this console stays on" : "OFF");
+#else
         pr("MAVLink bridge %s. Saved. Rebooting in about 2 s...\r\n", on ? "ON: after the reboot the console stays open for 6 s, then this UART carries MAVLink only (type  mav off  inside that window to undo)" : "OFF: normal console");
+#endif
     }
     else if (!strcmp(arg, "baud") && arg2)
     {
@@ -620,8 +585,8 @@ static void handleCmd(char *s)
         else pr("stream on: a line is printed ONLY when a channel changes. Nothing printed = nothing moved. Any key stops.\r\n");
     }
     else if (!strcmp(cmd, "events")) { eventsOn = !(arg && !strcmp(arg, "off")); pr("events %s\r\n", eventsOn ? "on" : "off"); }
-    else if (!strcmp(cmd, "cw")) { pr("transmitting a test carrier at 2440 MHz for 30 s (ELRS paused)...\r\n"); kftRfCw(30000); pr("carrier off. type reboot to return to normal operation\r\n"); }
-    else if (!strcmp(cmd, "rssi")) { static char rb2[300]; kftRfRssi(rb2, sizeof(rb2)); pr("%s", rb2); }
+    else if (!strcmp(cmd, "cw")) { uint8_t r = (arg && arg[0] == '2') ? 2 : 1; pr("transmitting a test carrier at 2440 MHz from RF module %u for 30 s (ELRS paused)...\r\n", (unsigned)r); kftRfCw(30000, r); pr("carrier off. type reboot to return to normal operation\r\n"); }
+    else if (!strcmp(cmd, "rssi")) { static char rb2[300]; kftRfRssi(rb2, sizeof(rb2), (arg && arg[0] == '2') ? 2 : 1); pr("%s", rb2); }
     else if (!strcmp(cmd, "rf")) { static char rb[900]; kftRfReport(rb, sizeof(rb)); pr("%s", rb); }
     else if (!strcmp(cmd, "rfscan")) rfScan();
     else if (!strcmp(cmd, "boot")) { const char *t = kftBootLogText(); size_t l = strlen(t); for (size_t i = 0; i < l; i += 400) pr("%.400s", t + i); }
@@ -629,12 +594,12 @@ static void handleCmd(char *s)
     else if (!strcmp(cmd, "reboot")) { pr("rebooting\r\n"); for (int i = 0; i < 40; i++) { kftUartPoll(); delay(5); } NVIC_SystemReset(); }
     else if (!strcmp(cmd, "proto"))
     {
-        if (!arg) { pr("serial output: %s\r\n   proto crsf    CRSF (default, 420000 baud)\r\n   proto sbus    standard INVERTED SBUS on PA2 - connect straight to the flight controller SBUS pin, no inverter\r\n   proto sbus-n  SBUS without inversion (plain UART level, for a logic analyser / FC with its own inversion setting)\r\n", protoName()); }
+        if (!arg) { pr("serial output: %s\r\n   proto crsf    CRSF, 420000 baud on " KFT_TXT_CRSF_PINS "\r\n   proto sbus    standard INVERTED SBUS on " KFT_TXT_SBUS_PIN " (default) - connect straight to the flight controller SBUS / RC IN pin, no inverter\r\n   proto sbus-n  SBUS without inversion (plain UART level, for a logic analyser / FC with its own inversion setting)\r\n", protoName()); }
         else if (!strcmp(arg, "crsf") || !strcmp(arg, "sbus") || !strcmp(arg, "sbus-n"))
         {
             config.SetSerialProtocol(!strcmp(arg, "sbus") ? PROTOCOL_SBUS : (!strcmp(arg, "sbus-n") ? PROTOCOL_INVERTED_SBUS : PROTOCOL_CRSF));
             rebootAtMs = millis() + 1500;     // the main loop writes the setting to flash first, then we reboot
-            pr("serial output set to %s. Saving and rebooting in about 2 s...\r\n", !strcmp(arg, "sbus") ? "SBUS (standard inverted, 100000 baud 8E2, PA2 / H2 pin 3, no inverter needed)" : (!strcmp(arg, "sbus-n") ? "SBUS NON-inverted (UART level, PA2)" : "CRSF"));
+            pr("serial output set to %s. Saving and rebooting in about 2 s...\r\n", !strcmp(arg, "sbus") ? "SBUS (standard inverted, 100000 baud 8E2, " KFT_TXT_SBUS_PIN ", no inverter needed)" : (!strcmp(arg, "sbus-n") ? "SBUS NON-inverted (UART level, " KFT_TXT_SBUS_PIN ")" : "CRSF (" KFT_TXT_CRSF_PINS ")"));
         }
         else pr("usage: proto [crsf|sbus|sbus-n]\r\n");
     }
@@ -647,6 +612,19 @@ static void handleCmd(char *s)
         else if (arg && !strcmp(arg, "test")) { char *a2 = strtok(nullptr, " \r\n"); bool on = a2 && !strcmp(a2, "on"); kftSbusSetTest(on); pr("sbus test pattern %s\r\n", on ? "ON: all 16 channels fixed at mid 1551, the transmitter is ignored. If Mission Planner STILL moves, the cause is the flight controller side (protocol detection / ground / wiring), not the radio data" : "off: live channels again"); }
         else if (arg && !strcmp(arg, "watch")) { char *a2 = strtok(nullptr, " \r\n"); bool on = a2 && !strcmp(a2, "on"); kftSbusSetWatch(on); pr("sbus watch %s\r\n", on ? "ON: a line is printed whenever an SBUS output channel really changes" : "off"); }
         else { static char sb[1100]; kftSbusReport(sb, sizeof(sb)); prBig(sb); }
+    }
+    else if (!strcmp(cmd, "radio"))
+    {
+        // two-module receiver: diversity = both modules on the same frequency (best packet wins),
+        // gemini = module 2 listens on the second (Gemini) frequency - use with  radio gemini  on the transmitter
+        if (!isDualRadio()) pr("radio: single-radio build - only RF module 1 is used\r\n");
+        else if (arg && (!strcmp(arg, "diversity") || !strcmp(arg, "gemini")))
+        {
+            config.SetAntennaMode(!strcmp(arg, "gemini") ? 1 : 0);
+            rebootAtMs = millis() + 1500;
+            pr("radio mode -> %s. Saving and rebooting in about 2 s...\r\n", arg);
+        }
+        else pr("radio mode: %s (both RF modules receive)\r\n  usage: radio diversity | gemini\r\n", config.GetAntennaMode() ? "gemini" : "diversity");
     }
     else if (!strcmp(cmd, "mav")) mavCommand(arg, strtok(nullptr, " \r\n"));
     else if (!strcmp(cmd, "chat")) { /* handled in handleLine */ }
@@ -696,7 +674,9 @@ static void chatPoll()
     char msg[KFT_CHAT_MAX + 1];
     while (kftChatTakeIn(msg, sizeof(msg)))
     {
-        if (!strcmp(msg, "?mav")) { rsStage = 1; continue; }                 // transmitter asks for the bridge status: answered below, not printed
+        if (!strcmp(msg, "?mav")) { rsStage = 1; continue; }
+        if (!strcmp(msg, "?pk0")) { mavConfigure(false); continue; }
+        if (!strcmp(msg, "?pk1")) { mavConfigure(true); continue; }                 // transmitter asks for the bridge status: answered below, not printed
         pr("\r\n[%lus] TX> %s\r\n> ", (unsigned long)(millis() / 1000), msg);
         if (linePos) kftUartQueue(line, linePos);
     }
@@ -714,13 +694,24 @@ void kftRxCliReady()
     if (config.GetSerialProtocol() == PROTOCOL_SBUS || config.GetSerialProtocol() == PROTOCOL_INVERTED_SBUS)
     {
         if (config.GetSerialProtocol() == PROTOCOL_SBUS)
-            kftBootLogf("flight-controller serial: STANDARD INVERTED SBUS, 100000 baud 8E2, on H2 pin3 = PA2, 3.3 V, generated by TIM2+DMA - no external inverter needed\r\n");
+            kftBootLogf("flight-controller serial: STANDARD INVERTED SBUS, 100000 baud 8E2, on " KFT_TXT_SBUS_PIN ", 3.3 V - no external inverter needed\r\n");
         else
-            kftBootLogf("flight-controller serial: SBUS NON-inverted (UART level), 100000 baud 8E2, on H2 pin3 = PA2\r\n");
+            kftBootLogf("flight-controller serial: SBUS NON-inverted (UART level), 100000 baud 8E2, on " KFT_TXT_SBUS_PIN "\r\n");
     }
     else
-        kftBootLogf("flight-controller serial: H2 pin3 = PA2 (RX board TX), pin2 = PA3 (RX board RX), 420000 baud for CRSF\r\n");
+        kftBootLogf("flight-controller serial: CRSF 420000 baud on " KFT_TXT_CRSF_PINS "\r\n");
+#if defined(KFT_RX_MAV_ON_H2)
     if (mavOn())
+    {
+        kftBootLogf("MAVLink bridge is ON (baud %lu) on " KFT_TXT_MAV_PINS ", starts in 1 s. This console stays on.\r\n", (unsigned long)mavBaud());
+        mavPending = true;
+        mavWindowEnd = millis() + 1000;
+    }
+    else kftBootLogf("MAVLink bridge is off (type  mav on  to use " KFT_TXT_MAV_PINS ")\r\n");
+    if (false)
+#else
+    if (mavOn())
+#endif
     {
         kftBootLogf("MAVLink bridge is ON (baud %lu): this console closes in 6 s and the UART carries MAVLink. To keep the console type:  mav off\r\n", (unsigned long)mavBaud());
         mavPending = true;
@@ -756,9 +747,17 @@ void kftRxCliPoll()
         NVIC_SystemReset();
     }
     if (mavPending && (int32_t)(millis() - mavWindowEnd) >= 0) mavStart();
+#if defined(KFT_RX_MAV_ON_H2)
+    if (mavActive) mavPoll();             // own UART on H2: the console below keeps running
+#else
     if (mavActive) { mavPoll(); return; }
+#endif
     if (sniffWait && (int32_t)(millis() - sniffWaitEnd) >= 0) sniffBegin();
+#if defined(KFT_RX_MAV_ON_H2)
+    if (sniffOn) sniffPoll();             // own UART on H2: console keeps running
+#else
     if (sniffOn) { sniffPoll(); return; }
+#endif
     if (!mavOn())      // bridge off: throw away any MAVLink bytes the transmitter sent to this receiver
     {
         uint8_t d[32];

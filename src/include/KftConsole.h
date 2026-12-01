@@ -42,5 +42,13 @@ extern volatile bool kftPollPause;   // true = timer poll stands aside (rfscan /
 #define KFT_BUSY_LEVEL() ((GPIO_PIN_BUSY == UNDEF_PIN) ? -1 : (int)digitalRead(GPIO_PIN_BUSY))
 
 // Over-the-air hardware tests (both boards).  Both stop the normal ELRS radio activity: type `reboot` afterwards.
-void kftRfCw(uint32_t ms);                      // blocking: unmodulated 2440 MHz carrier for ms milliseconds
-void kftRfRssi(char *buf, size_t n);            // blocking ~1.2 s: listen on 2440 MHz, report instantaneous RSSI
+void kftRfCw(uint32_t ms, uint8_t radio = 1);  // blocking: unmodulated 2440 MHz carrier for ms milliseconds (radio 1 or 2)
+void kftRfRssi(char *buf, size_t n, uint8_t radio = 1);   // blocking ~1.2 s: listen on 2440 MHz, report instantaneous RSSI
+
+// H743 receiver (KFT_RX_MAV_ON_H2): the MAVLink bridge has its own UART on header H2 (PA2 TX / PA3 RX, USART2),
+// so the console on PA9/PA10 stays usable while the bridge runs.  Non-blocking, 2 KB transmit ring.
+void kftMavPortBegin(uint32_t baud);
+void kftMavPortEnd();
+int  kftMavPortRead();
+void kftMavPortWrite(const uint8_t *p, int n);
+void kftMavPortPoll();

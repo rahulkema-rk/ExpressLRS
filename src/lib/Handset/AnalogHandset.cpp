@@ -7,7 +7,11 @@
 #include "logging.h"
 #include "KftCli.h"
 #include "OTA.h"
+#if defined(STM32H7xx)
+#include "stm32h7xx_hal.h"
+#else
 #include "stm32f4xx_hal.h"
+#endif
 
 extern "C" volatile uint8_t kft_clock_status;
 extern "C" volatile uint32_t kft_hse_measured_hz;
@@ -21,6 +25,27 @@ extern "C" volatile uint32_t kft_hse_measured_hz;
 #ifndef KFT_CONNECT_DELAY_MS
 #define KFT_CONNECT_DELAY_MS 1500        // time after boot before "handset connected"
 #endif
+// pin names come from the target header (KFT_NAME_*); the F405 T12 names are the defaults
+#if !defined(KFT_NAME_SW_E_P1)
+#define KFT_NAME_STICK_RX "PA1"
+#define KFT_NAME_STICK_RY "PA2"
+#define KFT_NAME_STICK_LX "PA3"
+#define KFT_NAME_STICK_LY "PC4"
+#define KFT_NAME_SW_E_P1  "PB0"
+#define KFT_NAME_SW_E_P2  "PB1"
+#define KFT_NAME_SW_F_P1  "PD2"
+#define KFT_NAME_SW_F_P2  "PC12"
+#define KFT_NAME_SW_G_P1  "PB12"
+#define KFT_NAME_SW_G_P2  "PB13"
+#define KFT_NAME_SW_H_P1  "PB14"
+#define KFT_NAME_SW_H_P2  "PB15"
+#define KFT_NAME_BTN_A    "PC6"
+#define KFT_NAME_BTN_B    "PC7"
+#define KFT_NAME_BTN_C    "PC8"
+#define KFT_NAME_BTN_D    "PC9"
+#define KFT_NAME_BUTTON   "PC10"
+#endif
+
 #ifndef KFT_ADC_BITS
 #define KFT_ADC_BITS 12
 #endif
@@ -198,7 +223,12 @@ static bool cfgValid(const KftCfg &c)
 //  - ELRS settings live in sector 11, firmware in sectors 0-4
 //  - written only by the console commands "cal save" / "cfg save" (flash erase stalls the MCU ~1-2 s)
 // ---------------------------------------------------------------------------
+#if defined(STM32H7xx)
+// H743 (1 MB): flash bank 2 sector 2 = 0x08140000 (ELRS settings use bank 2 sector 3, the firmware stays in bank 1)
+#define KFT_CAL_ADDR      0x08140000UL
+#else
 #define KFT_CAL_ADDR      0x080C0000UL
+#endif
 #define KFT_CAL_MAGIC     0x4B465443UL   // 'KFTC'
 #define KFT_CAL_VERSION   2UL
 
@@ -297,6 +327,30 @@ static void blobFill(SettingsBlob &b, bool haveCal, const int16_t *mn, const int
     b.crc = blobCrc(&b, sizeof(b));
 }
 
+#if defined(STM32H7xx)
+static bool flashWriteBlob(const SettingsBlob &b)
+{
+    // the H7 programs 32-byte flash words; pad the blob with 0xFF
+    alignas(32) uint8_t buf[((sizeof(SettingsBlob) + 31) / 32) * 32];
+    memset(buf, 0xFF, sizeof(buf));
+    memcpy(buf, &b, sizeof(b));
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG_BANK2(FLASH_FLAG_ALL_ERRORS_BANK2);
+    FLASH_EraseInitTypeDef er = {};
+    er.TypeErase = FLASH_TYPEERASE_SECTORS;
+    er.Banks = FLASH_BANK_2;
+    er.Sector = FLASH_SECTOR_2;
+    er.NbSectors = 1;
+    er.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+    uint32_t err = 0;
+    bool ok = (HAL_FLASHEx_Erase(&er, &err) == HAL_OK);
+    for (unsigned i = 0; ok && i < sizeof(buf); i += 32)
+        ok = (HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, KFT_CAL_ADDR + i, (uint32_t)(uintptr_t)(buf + i)) == HAL_OK);
+    HAL_FLASH_Lock();
+    SCB_InvalidateDCache_by_Addr((uint32_t *)KFT_CAL_ADDR, sizeof(buf));   // later reads must see the new data, not the cache
+    return ok;
+}
+#else
 static bool flashWriteBlob(const SettingsBlob &b)
 {
     HAL_FLASH_Unlock();
@@ -313,6 +367,8 @@ static bool flashWriteBlob(const SettingsBlob &b)
     HAL_FLASH_Lock();
     return ok;
 }
+
+#endif
 
 // write the current settings plus the calibration currently in use (if it is a real one)
 static bool settingsSaveCurrent()
@@ -421,7 +477,7 @@ static int32_t rawLo[ST_COUNT] = { 4095, 4095, 4095, 4095 }, rawHi[ST_COUNT] = {
 // prints the spread of the raw ADC readings since the previous call, then starts a new measurement
 void kftStickTest()
 {
-    static const char *const nm[ST_COUNT] = { "right X (ail, PA1)", "right Y (ele, PA2)", "left X  (rud, PA3)", "left Y  (thr, PC4)" };
+    static const char *const nm[ST_COUNT] = { "right X (ail, " KFT_NAME_STICK_RX ")", "right Y (ele, " KFT_NAME_STICK_RY ")", "left X  (rud, " KFT_NAME_STICK_LX ")", "left Y  (thr, " KFT_NAME_STICK_LY ")" };
     kftCliPrint("raw ADC spread since the last  sticktest  (hands OFF the sticks; 0..4095):\r\n");
     for (int i = 0; i < ST_COUNT; i++)
     {
@@ -524,13 +580,13 @@ void kftCfgShow()
 // ---------------------------------------------------------------------------
 struct TestPin { uint8_t pin; const char *name; const char *label; };
 static const TestPin testPins[] = {
-    { (uint8_t)KFT_PIN_SW_E_P1, "PB0",  "SW E pos 1" }, { (uint8_t)KFT_PIN_SW_E_P2, "PB1",  "SW E pos 2" },
-    { (uint8_t)KFT_PIN_SW_F_P1, "PD2",  "SW F pos 1" }, { (uint8_t)KFT_PIN_SW_F_P2, "PC12", "SW F pos 2" },
-    { (uint8_t)KFT_PIN_SW_G_P1, "PB12", "SW G pos 1" }, { (uint8_t)KFT_PIN_SW_G_P2, "PB13", "SW G pos 2" },
-    { (uint8_t)KFT_PIN_SW_H_P1, "PB14", "SW H pos 1" }, { (uint8_t)KFT_PIN_SW_H_P2, "PB15", "SW H pos 2" },
-    { (uint8_t)KFT_PIN_BTN_A,   "PC6",  "button A" },   { (uint8_t)KFT_PIN_BTN_B,   "PC7",  "button B" },
-    { (uint8_t)KFT_PIN_BTN_C,   "PC8",  "button C" },   { (uint8_t)KFT_PIN_BTN_D,   "PC9",  "button D" },
-    { (uint8_t)GPIO_PIN_BUTTON, "PC10", "Button_WIFI (bind button)" },
+    { (uint8_t)KFT_PIN_SW_E_P1, KFT_NAME_SW_E_P1, "SW E pos 1" }, { (uint8_t)KFT_PIN_SW_E_P2, KFT_NAME_SW_E_P2, "SW E pos 2" },
+    { (uint8_t)KFT_PIN_SW_F_P1, KFT_NAME_SW_F_P1, "SW F pos 1" }, { (uint8_t)KFT_PIN_SW_F_P2, KFT_NAME_SW_F_P2, "SW F pos 2" },
+    { (uint8_t)KFT_PIN_SW_G_P1, KFT_NAME_SW_G_P1, "SW G pos 1" }, { (uint8_t)KFT_PIN_SW_G_P2, KFT_NAME_SW_G_P2, "SW G pos 2" },
+    { (uint8_t)KFT_PIN_SW_H_P1, KFT_NAME_SW_H_P1, "SW H pos 1" }, { (uint8_t)KFT_PIN_SW_H_P2, KFT_NAME_SW_H_P2, "SW H pos 2" },
+    { (uint8_t)KFT_PIN_BTN_A,   KFT_NAME_BTN_A,   "button A" },   { (uint8_t)KFT_PIN_BTN_B,   KFT_NAME_BTN_B,   "button B" },
+    { (uint8_t)KFT_PIN_BTN_C,   KFT_NAME_BTN_C,   "button C" },   { (uint8_t)KFT_PIN_BTN_D,   KFT_NAME_BTN_D,   "button D" },
+    { (uint8_t)GPIO_PIN_BUTTON, KFT_NAME_BUTTON,  "Button_WIFI (bind button)" },
 };
 static constexpr int TEST_PINS = sizeof(testPins) / sizeof(testPins[0]);
 static bool pinWatch = false;
@@ -553,7 +609,7 @@ static void pinWatchPoll()                  // called every 1 ms; 10 ms debounce
         if (++ptCount[i] >= 10)
         {
             ptLevel[i] = v; ptCount[i] = 0;
-            kftCliPrint("PIN %-4s (%s) -> %s\r\n", testPins[i].name, testPins[i].label, v ? "HIGH (open)" : "LOW (closed to GND)");
+            kftCliPrint("PIN %-5s (%s) -> %s\r\n", testPins[i].name, testPins[i].label, v ? "HIGH (open)" : "LOW (closed to GND)");
         }
     }
 }
@@ -562,8 +618,8 @@ void kftPinsShow()
 {
     kftCliPrint("digital inputs (1 = HIGH/open, 0 = LOW/closed to GND):\r\n");
     for (int i = 0; i < TEST_PINS; i++)
-        kftCliPrint("  %-4s %-26s = %d\r\n", testPins[i].name, testPins[i].label, digitalRead(testPins[i].pin));
-    kftCliPrint("analog (0..4095): PA1 right X = %ld   PA2 right Y = %ld   PA3 left X = %ld   PC4 left Y = %ld\r\n",
+        kftCliPrint("  %-5s %-26s = %d\r\n", testPins[i].name, testPins[i].label, digitalRead(testPins[i].pin));
+    kftCliPrint("analog (0..4095): " KFT_NAME_STICK_RX " right X = %ld   " KFT_NAME_STICK_RY " right Y = %ld   " KFT_NAME_STICK_LX " left X = %ld   " KFT_NAME_STICK_LY " left Y = %ld\r\n",
                 (long)stickNow(ST_RX), (long)stickNow(ST_RY), (long)stickNow(ST_LX), (long)stickNow(ST_LY));
 }
 
@@ -662,7 +718,7 @@ void AnalogHandset::Begin()
             for (int i = 0; i < ST_COUNT; i++) { int32_t r = readRaw(sticks[i]); if (r < lo[i]) lo[i] = r; if (r > hi[i]) hi[i] = r; }
             delay(5);
         }
-        static const char *const nm[ST_COUNT] = { "ail (right X, PA1)", "ele (right Y, PA2)", "rud (left X, PA3)", "thr (left Y, PC4)" };
+        static const char *const nm[ST_COUNT] = { "ail (right X, " KFT_NAME_STICK_RX ")", "ele (right Y, " KFT_NAME_STICK_RY ")", "rud (left X, " KFT_NAME_STICK_LX ")", "thr (left Y, " KFT_NAME_STICK_LY ")" };
         for (int i = 0; i < ST_COUNT; i++)
             if (hi[i] - lo[i] > 80)
             {

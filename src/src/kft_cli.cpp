@@ -14,6 +14,7 @@
 #include "crsf_protocol.h"
 #include "logging.h"
 #include "KftChat.h"
+#include "KftMavPack.h"
 
 extern "C" volatile uint8_t kft_clock_status;
 extern "C" volatile uint32_t kft_hse_measured_hz;
@@ -74,8 +75,6 @@ static ReqSeen  reqSeen[8];
 // ---- what the flight controller sends (decoded on the way to the PC, only for the `mav` status command) ----
 struct IdStat { uint32_t id; uint32_t n; uint32_t firstMs; uint32_t lastMs; };
 static IdStat   idSt[12];
-static uint8_t  dnBuf[300];
-static uint16_t dnLen = 0, dnNeed = 0;
 static uint32_t mavT0 = 0;                       // first MAVLink data of this session
 static uint16_t rcVal[16]; static uint32_t rcLastMs = 0, rcFrames = 0;
 static uint16_t prmCount = 0; static uint32_t prmN = 0;
@@ -104,14 +103,20 @@ static void dnFrame(const uint8_t *f, uint16_t n)
     }
     else if (id == 22 && plen >= 8) { prmCount = (uint16_t)(p[4] | (p[5] << 8)); prmN++; }
 }
+static kftpk::Splitter dnSplit;                    // cuts the radio stream into whole MAVLink frames and Update 32 compact items
+static kftpk::Dec      dnDec;                      // turns compact items back into normal MAVLink frames
 static void dnByte(uint8_t b)
 {
-    if (dnLen == 0) { if (b == 0xFD || b == 0xFE) { dnBuf[0] = b; dnLen = 1; dnNeed = 0; } return; }
-    dnBuf[dnLen++] = b;
-    if (dnLen == 2) dnNeed = (dnBuf[0] == 0xFD) ? (uint16_t)(12 + dnBuf[1]) : (uint16_t)(8 + dnBuf[1]);
-    else if (dnLen == 3 && dnBuf[0] == 0xFD && (dnBuf[2] & 1)) dnNeed += 13;
-    if (dnNeed && dnLen >= dnNeed) { dnFrame(dnBuf, dnLen); dnLen = 0; }
-    else if (dnLen >= sizeof(dnBuf)) dnLen = 0;
+    int r = dnSplit.feed(b);
+    if (!r) return;
+    if (r == 1) { dnFrame(dnSplit.buf, dnSplit.len); ringPush((const char *)dnSplit.buf, dnSplit.len); }
+    else
+    {
+        uint8_t out[64];
+        int m = dnDec.item(dnSplit.buf, dnSplit.len, out, millis());
+        if (m > 0) { dnFrame(out, (uint16_t)m); ringPush((const char *)out, m); }
+    }
+    dnSplit.done();
 }
 
 bool kftMavUsbActive() { return (int32_t)(mavUsbUntil - millis()) > 0; }
@@ -190,15 +195,15 @@ void kftCliPrint(const char *fmt, ...)
 void kftMavDownlink(const uint8_t *p, int n)
 {
     mavUsbUntil = millis() + 5000;          // MAVLink is arriving from the radio: the USB port is a MAVLink port now
-    for (int i = 0; i < n; i++) dnByte(p[i]);   // statistics for the `mav` command (must run before mavLastDown is updated)
+    if (!mavLastDown || millis() - mavLastDown > 30000) { dnSplit.reset(); dnDec.reset(); }    // new session
+    for (int i = 0; i < n; i++) dnByte(p[i]);   // whole frames go to the USB ring (same drain path as the console, flushed from kftCliPoll()), statistics included
     mavLastDown = millis();
     mavDownBytes += n;
-    ringPush((const char *)p, n);           // same drain path as the console, flushed from kftCliPoll()
 }
 
 static void mavStatus()
 {
-    kftCliPrint("KFT firmware: Update 31\r\n");
+    kftCliPrint("KFT firmware: Update 33b\r\n");
     kftCliPrint("MAVLink bridge (USB-C COM port <-> radio):\r\n");
     kftCliPrint("  USB port is in %s mode%s\r\n", kftMavUsbActive() ? "MAVLINK" : "console", kftMavUsbActive() ? " (console text is not sent to USB now)" : " (switches to MAVLink by itself when Mission Planner sends a MAVLink packet or MAVLink arrives from the receiver)");
     kftCliPrint("  PC to radio: %lu frames (%lu bytes), repeats skipped %lu, dropped (queue full) %lu;  radio to PC: %lu bytes, last data from the receiver %s\r\n",
@@ -206,6 +211,8 @@ static void mavStatus()
                 mavLastDown ? "seen" : "never");
     if (mavLastDown) kftCliPrint("  last radio->PC data %lu s ago\r\n", (unsigned long)((millis() - mavLastDown) / 1000));
     kftCliPrint("  link %s. For more bandwidth type  tlm 8  (telemetry 1:2).  To see what the receiver sees: type  mav rx\r\n", connectionState == connected ? "CONNECTED" : "not connected");
+    kftCliPrint("  compact items: context %lu, RC %lu, parameters %lu, damaged %lu, skipped %lu;  radio bytes in %lu, rebuilt MAVLink bytes out %lu\r\n",
+                (unsigned long)dnDec.nCtx, (unsigned long)dnDec.nRc, (unsigned long)dnDec.nPrm, (unsigned long)dnDec.nErr, (unsigned long)dnDec.nSkip, (unsigned long)dnDec.bytesIn, (unsigned long)dnDec.bytesOut);
     if (!mavT0) { kftCliPrint("  nothing from the flight controller yet.\r\n"); return; }
     uint32_t now = millis();
     kftCliPrint("  what the flight controller sent (seconds since the first MAVLink data, %lu s ago):\r\n", (unsigned long)((now - mavT0) / 1000));
@@ -223,7 +230,7 @@ static void mavStatus()
         kftCliPrint("  RC input the flight controller sees (RC_CHANNELS, %lu s ago):", (unsigned long)((now - rcLastMs) / 1000));
         for (int i = 0; i < 8; i++) kftCliPrint(" %u", (unsigned)rcVal[i]);
         kftCliPrint("\r\n");
-        if (zero) kftCliPrint("  >> all 0: the flight controller itself receives NO SBUS. Check: receiver PA2 -> flight controller RC IN wire, common GND, RC_PROTOCOLS includes SBUS, and on the receiver  sbus selftest\r\n");
+        if (zero) kftCliPrint("  >> all 0: the flight controller itself receives NO SBUS. Check: receiver SBUS pin (H2 pin 1 = PB10 on the RX V2 board, PA2 on the F405 receiver) -> flight controller RC IN wire, common GND, RC_PROTOCOLS includes SBUS, and on the receiver  sbus selftest\r\n");
         else kftCliPrint("  >> non-zero: SBUS is reaching the flight controller and the values arrive here. Radio Calibration must move.\r\n");
     }
     else kftCliPrint("  no RC_CHANNELS received yet (the receiver asks the flight controller for it automatically; allow 10 s after the link connects)\r\n");
@@ -268,9 +275,16 @@ static void printRates()
 static void printStatus()
 {
     uint32_t hz = 1000000UL / ExpressLRS_currAirRate_Modparams->interval;
+#if defined(KFT_MCU_H743)
+    kftCliPrint("ELRS %s  target KFT_T12_H743 (STM32H743VGT6, T12 V2)  KFT Update 33b\r\n", "3.5.0-kft");
+    kftCliPrint("clock: status=%u (1=8 MHz crystal ok 2=no crystal, HSI) SYSCLK=%lu Hz (expected 400000000)\r\n",
+                (unsigned)kft_clock_status, (unsigned long)SystemCoreClock);
+    kftCliPrint("radios: %s\r\n", (GPIO_PIN_NSS_2 != UNDEF_PIN) ? "2 (RF1 = U2, RF2 = U13, ELRS dual-radio mode)" : "1 (RF1 = U2 only, single-radio build)");
+#else
     kftCliPrint("ELRS %s  target KFT_T12  ver %s\r\n", "3.5.0-kft", (const char *)"3.5.0");
     kftCliPrint("clock: status=%u (1=HSE ok 2=no HSE 3=HSE!=HSE_VALUE) HSE measured=%lu Hz SYSCLK=%lu Hz\r\n",
                 (unsigned)kft_clock_status, (unsigned long)kft_hse_measured_hz, (unsigned long)SystemCoreClock);
+#endif
     kftCliPrint("link : %s\r\n", stateName());
     kftCliPrint("rf   : packets sent %lu  telemetry heard %lu  (RX not bound/linked => heard stays 0)\r\n", (unsigned long)kftCnt[KFT_C_TXDONE], (unsigned long)kftCnt[KFT_C_PKT_OK]);
     kftCliPrint("rate : idx %u (%lu Hz)   tlm ratio enum %u   power enum %u (min %u max %u)\r\n",
@@ -304,8 +318,9 @@ static void printHelp()
     kftCliPrint("%s", "  cal start         begin stick calibration (move BOTH sticks to every extreme, throttle full range)\r\n");
     kftCliPrint("%s", "  cal save          release sticks (centred, throttle low) then save to flash\r\n");
     kftCliPrint("%s", "  cal show|reset    show / erase saved calibration\r\n");
-    kftCliPrint("%s", "  cw                30 s test carrier at 2440 MHz (then reboot)\r\n");
-    kftCliPrint("%s", "  rssi              listen on 2440 MHz and print signal strength (then reboot)\r\n");
+    kftCliPrint("%s", "  radio [gemini|ant1|ant2|switch]  which RF module(s) transmit (two-module board; default gemini)\r\n");
+    kftCliPrint("%s", "  cw [1|2]          30 s test carrier at 2440 MHz from RF module 1 (default) or 2 (then reboot)\r\n");
+    kftCliPrint("%s", "  rssi [1|2]        listen on 2440 MHz with RF module 1 or 2, print signal strength (then reboot)\r\n");
     kftCliPrint("%s", "  rf                E28 radio self-test result + live PA/BUSY/DIO1 pin levels\r\n");
     kftCliPrint("%s", "  boot              show the start-up messages again\r\n");
     kftCliPrint("%s", "  bind              enter binding mode\r\n");
@@ -342,6 +357,17 @@ static void handleCmd(char *s)
         int v = atoi(arg);
         if (v >= 0 && v < RATE_MAX) { config.SetRate(v); kftCliPrint("rate -> %d (saving, link will resync, ~1-2 s)\r\n", v); }
         else kftCliPrint("rate index 0..%d\r\n", RATE_MAX - 1);
+    }
+    else if (!strcmp(cmd, "radio"))
+    {
+        // dual-radio transmit mode (H743 T12 V2 with two RF modules).  Saved with the model settings.
+        static const char *const nm[4] = { "gemini (both modules transmit, two frequencies)", "ant1 (RF module 1 / U2 only)", "ant2 (RF module 2 / U13 only)", "switch (alternate RF1 / RF2 every packet)" };
+        int v = -1;
+        if (arg && !strcmp(arg, "gemini")) v = 0; else if (arg && !strcmp(arg, "ant1")) v = 1;
+        else if (arg && !strcmp(arg, "ant2")) v = 2; else if (arg && !strcmp(arg, "switch")) v = 3;
+        if (!isDualRadio()) kftCliPrint("radio: single-radio build/board - only RF module 1 is used\r\n");
+        else if (v >= 0) { config.SetAntennaMode((uint8_t)v); kftCliPrint("radio mode -> %s (saved)\r\n", nm[v]); }
+        else kftCliPrint("radio mode: %s\r\n  usage: radio gemini | ant1 | ant2 | switch\r\n", nm[config.GetAntennaMode() & 3]);
     }
     else if (!strcmp(cmd, "tlm") && arg)
     {
@@ -443,8 +469,8 @@ static void handleCmd(char *s)
         if (r == 0) kftCliPrint("led %s = %s\r\n", arg, a2);
         else kftCliPrint("usage: led <a|b|c|d|wifi|power> on|off|auto\r\n");
     }
-    else if (!strcmp(cmd, "cw")) { kftCliPrint("transmitting a test carrier at 2440 MHz for 30 s (ELRS paused)...\r\n"); kftRfCw(30000); kftCliPrint("carrier off. type reboot to return to normal operation\r\n"); }
-    else if (!strcmp(cmd, "rssi")) { static char rb2[300]; kftRfRssi(rb2, sizeof(rb2)); kftCliPrint("%s", rb2); }
+    else if (!strcmp(cmd, "cw")) { uint8_t r = (arg && arg[0] == '2') ? 2 : 1; kftCliPrint("transmitting a test carrier at 2440 MHz from RF module %u for 30 s (ELRS paused)...\r\n", (unsigned)r); kftRfCw(30000, r); kftCliPrint("carrier off. type reboot to return to normal operation\r\n"); }
+    else if (!strcmp(cmd, "rssi")) { static char rb2[300]; kftRfRssi(rb2, sizeof(rb2), (arg && arg[0] == '2') ? 2 : 1); kftCliPrint("%s", rb2); }
     else if (!strcmp(cmd, "rf")) { static char rb[900]; kftRfReport(rb, sizeof(rb)); kftCliPrint("%s", rb); }
     else if (!strcmp(cmd, "boot")) { printBootLog(); }
     else if (!strcmp(cmd, "beep")) { kftBeep(arg ? atoi(arg) : 300); kftCliPrint("beep\r\n"); }
@@ -457,6 +483,15 @@ static void handleCmd(char *s)
             int r = kftChatSubmit("?mav");
             if (r == KFT_CHAT_OK) kftCliPrint("asked the receiver. Its answer arrives as 5 lines  RX> ...  within about 10-20 s (works while the MAVLink bridge runs; needs link CONNECTED).\r\n");
             else if (r == KFT_CHAT_NOLINK) kftCliPrint("link is not CONNECTED: the receiver cannot answer.\r\n");
+            else kftCliPrint("radio chat is busy, try again in a few seconds.\r\n");
+        }
+        else if (arg && !strcmp(arg, "compact"))
+        {
+            char *a2 = strtok(nullptr, " \r\n");
+            bool off = a2 && !strcmp(a2, "off");
+            int r = kftChatSubmit(off ? "?pk1" : "?pk0");
+            if (r == KFT_CHAT_OK) kftCliPrint("receiver switched to %s (Update 31 style = raw frames, slower). Takes effect in a few seconds.\r\n", off ? "LEGACY" : "COMPACT items");
+            else if (r == KFT_CHAT_NOLINK) kftCliPrint("link is not CONNECTED.\r\n");
             else kftCliPrint("radio chat is busy, try again in a few seconds.\r\n");
         }
         else mavStatus();

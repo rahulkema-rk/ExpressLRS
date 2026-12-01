@@ -1,4 +1,5 @@
-// KFT receiver: standard (inverted) SBUS output on PA2 (H2 pin 3) WITHOUT an external inverter.
+// KFT receiver: standard (inverted) SBUS output WITHOUT an external inverter.
+//   F405 board: PA2 (H2 pin 3), timer+DMA bit stream (below).   H743 board (Update 33): PB10 (H2 pin 1), USART3 with TXINV.
 //
 // The STM32F405 UART cannot invert its TX line, so the SBUS frame is turned into a bit stream in software
 // and played out on PA2 by timer TIM2 + DMA1 (stream 1, channel 3): one DMA transfer per bit, 100000 bit/s,
@@ -86,6 +87,6 @@ void kftSbusSelfTest(char *out, size_t cap);   // reads PA2 back while one test 
 void kftSbusSetTest(bool on);         // fixed all-mid pattern (isolates ArduPilot / wiring from the radio data)
 void kftSbusSetSticksHold(bool on);   // CH1-4 frozen at mid (isolation test)
 Stream &kftSbusPort();                                       // the Stream object SerialSBUS writes its frames to
-void kftSbusBegin();                                         // configure PA2/TIM2/DMA1 and idle the line low
+void kftSbusBegin(bool invert = true);                       // F405: PA2/TIM2/DMA1 (always inverted).  H743: USART3 on PB10, TXINV = invert
 void kftSbusReport(char *out, size_t cap);                   // counters + last frame decoded to microseconds
 #endif

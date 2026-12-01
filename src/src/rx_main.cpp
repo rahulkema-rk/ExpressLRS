@@ -1372,7 +1372,17 @@ static void setupSerial()
 #endif
     bool invert = config.GetSerialProtocol() == PROTOCOL_SBUS || config.GetSerialProtocol() == PROTOCOL_INVERTED_CRSF || config.GetSerialProtocol() == PROTOCOL_DJI_RS_PRO;
 
-#if defined(TARGET_RX_KFT_F405)
+#if defined(TARGET_RX_KFT_F405) && defined(KFT_MCU_H743)
+    if ((config.GetSerialProtocol() == PROTOCOL_SBUS || config.GetSerialProtocol() == PROTOCOL_INVERTED_SBUS) && !firmwareOptions.is_airport)
+    {
+        // H743 receiver: SBUS on its own pin PB10 (H2 pin 1) by USART3; the H743 inverts the line itself.
+        // PA2/PA3 (H2 pins 3/2) stay free for the MAVLink bridge.
+        kftSbusBegin(config.GetSerialProtocol() == PROTOCOL_SBUS);
+        static NullStream kftSbusNullIn;
+        serialIO = new SerialSBUS(kftSbusPort(), kftSbusNullIn);
+        return;
+    }
+#elif defined(TARGET_RX_KFT_F405)
     if (config.GetSerialProtocol() == PROTOCOL_SBUS && !firmwareOptions.is_airport)
     {
         // Standard (inverted) SBUS without an external inverter: the F405 UART cannot invert, so the frame is

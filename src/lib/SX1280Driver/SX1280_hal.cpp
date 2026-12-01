@@ -96,6 +96,7 @@ void SX1280Hal::init()
 #if defined(TARGET_TX_KFT_T12) || defined(TARGET_RX_KFT_F405)
     // KFT: SPI1 sits on APB2 = 84 MHz, so DIV4 would be 21 MHz - above the SX1280/81 limit of 18 MHz and
     // far too fast for jumper wires (unstable chip-revision reads, no link).  DIV16 = 5.25 MHz.
+    // H743 boards (Update 33): SPI1 kernel clock = PLL1Q = 100 MHz, DIV16 = 6.25 MHz (two radios share the bus).
     SPIEx.setClockDivider(SPI_CLOCK_DIV16);
 #else
     SPIEx.setClockDivider(SPI_CLOCK_DIV4); // 72 / 8 = 9 MHz
